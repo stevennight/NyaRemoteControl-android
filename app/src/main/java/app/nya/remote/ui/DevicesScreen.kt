@@ -57,12 +57,27 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.platform.LocalContext
+import app.nya.remote.core.PairingLink
 import app.nya.remote.data.Host
 
 /** What the devices page asks for. */
 interface DeviceActions {
-    /** Connect to [address]; [name] names a host that is not saved yet. */
+    /** Connect to [address] (or a pairing link in it); [name] names a host that is not saved yet. */
     fun connect(address: String, name: String? = null)
+    /** Connect with a pairing link (no further confirmation); [name] names a new host. */
+    fun connectLink(link: PairingLink, name: String? = null)
+    /** Scan a pairing QR code (asks for the camera when needed), then connect. */
+    fun scanQr()
     fun hostSettings(h: Host)
     fun copyAddress(h: Host)
     fun installUpdate()
@@ -92,6 +107,12 @@ fun DevicesScreen(model: LauncherModel, actions: DeviceActions, padding: Padding
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("设备", fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Text("  ${hosts.size} 台", color = muted, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = actions::scanQr, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    Icon(QrScanIcon, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("扫码")
+                }
+                Spacer(Modifier.width(8.dp))
                 OutlinedButton(onClick = { adding = true }) {
                     Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
@@ -141,6 +162,14 @@ fun DevicesScreen(model: LauncherModel, actions: DeviceActions, padding: Padding
                 adding = false
                 actions.connect(a, n.ifBlank { null })
             },
+            onConnectLink = { l, n ->
+                adding = false
+                actions.connectLink(l, n.ifBlank { null })
+            },
+            onScan = {
+                adding = false
+                actions.scanQr()
+            },
         )
     }
     renaming?.let { h ->
@@ -179,7 +208,7 @@ private fun QuickConnect(address: String, onChange: (String) -> Unit, onGo: () -
             address,
             { onChange(it.trim()) },
             Modifier.weight(1f),
-            placeholder = { Text("输入地址直接连接，例如 100.64.0.2", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            placeholder = { Text("输入地址或粘贴配对链接直接连接，例如 100.64.0.2", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
             keyboardActions = KeyboardActions(onGo = { if (address.isNotBlank()) onGo() }),
@@ -263,7 +292,7 @@ private fun AddCard(empty: Boolean, onClick: () -> Unit) {
         Text("添加设备", color = muted, fontSize = 15.sp, modifier = Modifier.padding(top = 4.dp))
         if (empty) {
             Text(
-                "输入被控端的地址（Tailscale / EasyTier 等组网后的 IP）",
+                "输入被控端的地址（Tailscale / EasyTier 等组网后的 IP），或扫描被控端“本机”页上的配对二维码",
                 color = muted,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 4.dp),
@@ -272,25 +301,73 @@ private fun AddCard(empty: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** A pairing link on the clipboard (read once, when the add dialog opens: Android 12+ shows a toast). */
+private fun clipboardLink(context: Context): PairingLink? = try {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val d = cm.primaryClipDescription
+    if (d == null || !(d.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) || d.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML))) {
+        null
+    } else {
+        PairingLink.find(cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString())
+    }
+} catch (_: Exception) {
+    null
+}
+
 @Composable
-private fun AddDialog(onDismiss: () -> Unit, onSave: (String, String) -> String?, onConnect: (String, String) -> Unit) {
+private fun AddDialog(
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> String?,
+    onConnect: (String, String) -> Unit,
+    onConnectLink: (PairingLink, String) -> Unit,
+    onScan: () -> Unit,
+) {
+    val context = LocalContext.current
     var address by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var pasted by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        clipboardLink(context)?.let {
+            if (address.isEmpty()) {
+                address = it.link
+                pasted = true
+            }
+        }
+    }
+    val link = remember(address) { PairingLink.find(address) }
+    val brokenLink = link == null && PairingLink.mayContain(address)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("添加设备") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("被控端的地址（Tailscale / EasyTier 等组网后的 IP，可带端口）。第一次连接时输入被控端显示的配对码。", fontSize = 13.5.sp, color = muted)
+                Text(
+                    "被控端的地址（Tailscale / EasyTier 等组网后的 IP，可带端口），第一次连接时输入被控端显示的配对码；" +
+                        "或粘贴被控端“本机”页上的配对链接、点右侧图标扫描配对二维码。",
+                    fontSize = 13.5.sp,
+                    color = muted,
+                )
                 OutlinedTextField(
                     address,
-                    { address = it.trim() },
-                    label = { Text("地址") },
+                    {
+                        address = it.trim()
+                        pasted = false
+                        error = null
+                    },
+                    label = { Text("地址或配对链接") },
                     placeholder = { Text("100.64.0.2 或 host:47100") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    trailingIcon = {
+                        IconButton(onClick = onScan) { Icon(QrScanIcon, "扫描配对二维码") }
+                    },
                 )
+                if (link != null) {
+                    LinkSummary(link, if (pasted) "已从剪贴板识别配对链接：连接时自动配对" else "已识别配对链接：连接时自动配对")
+                } else if (brokenLink) {
+                    Text("配对链接无效或不完整（复制时少了一部分？）", color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                }
                 OutlinedTextField(
                     name,
                     { name = it },
@@ -303,12 +380,74 @@ private fun AddDialog(onDismiss: () -> Unit, onSave: (String, String) -> String?
         },
         confirmButton = {
             Row {
-                TextButton(onClick = { error = onSave(address, name) }, enabled = address.isNotBlank()) { Text("仅保存") }
-                TextButton(onClick = { onConnect(address, name.trim()) }, enabled = address.isNotBlank()) { Text("连接") }
+                // A pairing link pairs while connecting: nothing to save without connecting.
+                if (link == null) {
+                    TextButton(onClick = { error = onSave(address, name) }, enabled = address.isNotBlank() && !brokenLink) { Text("仅保存") }
+                }
+                TextButton(
+                    onClick = { if (link != null) onConnectLink(link, name.trim()) else onConnect(address, name.trim()) },
+                    enabled = address.isNotBlank() && !brokenLink,
+                ) { Text("连接") }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
+}
+
+/** What a pairing link connects to. */
+@Composable
+private fun LinkSummary(link: PairingLink, headline: String) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(headline, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+        if (link.name.isNotBlank()) Text(link.name, fontSize = 13.5.sp)
+        Text(link.addresses.joinToString("\n"), fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = muted)
+    }
+}
+
+/**
+ * A `nyaremote://` link was opened from another app: ask before connecting
+ * (a link from someone else would send them this phone's keyboard input,
+ * clipboard and files).
+ */
+@Composable
+fun LinkConfirmDialog(link: PairingLink, onConnect: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("配对链接") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("通过配对链接连接 ${link.label}？", fontSize = 15.sp)
+                Text(link.addresses.joinToString("\n"), fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = muted)
+                Text(
+                    "连接后，你在手机上的键盘输入、剪贴板和发送的文件都会传到这台电脑。只打开你自己或信任的人发来的链接。",
+                    fontSize = 13.sp,
+                    color = muted,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onConnect) { Text("连接") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+/** Scan frame: four corners and a line (the core icon set has no QR icon). */
+val QrScanIcon: ImageVector by lazy {
+    ImageVector.Builder("QrScan", 24.dp, 24.dp, 24f, 24f).apply {
+        path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+            moveTo(3f, 8f); lineTo(3f, 3f); lineTo(8f, 3f)
+            moveTo(16f, 3f); lineTo(21f, 3f); lineTo(21f, 8f)
+            moveTo(21f, 16f); lineTo(21f, 21f); lineTo(16f, 21f)
+            moveTo(8f, 21f); lineTo(3f, 21f); lineTo(3f, 16f)
+            moveTo(7f, 12f); lineTo(17f, 12f)
+        }
+    }.build()
 }
 
 @Composable

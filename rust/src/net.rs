@@ -19,6 +19,7 @@ use nya_proto::pb::{self, control_msg::Msg, Feature};
 use nya_proto::{MAX_MESSAGE_LEN, MAX_VIDEO_FRAME_LEN};
 use nya_transport::files::FileLink;
 use nya_transport::identity::peer_fingerprint;
+use nya_transport::invite::Invite;
 use nya_transport::pairing::{self, PairingKey, Transcript};
 use nya_transport::quinn::{Connection, Endpoint, RecvStream, SendStream};
 use nya_transport::{Fingerprint, Identity};
@@ -175,7 +176,77 @@ pub async fn connect(
     mode: Transport,
     prefer_tcp: bool,
 ) -> Result<Link> {
-    let (endpoint, conn, via_tcp) = open(addr, id, pinned, mode, prefer_tcp).await.with_context(|| format!("连接 {addr} 失败"))?;
+    let opened = open(addr, id, pinned, mode, prefer_tcp).await.with_context(|| format!("连接 {addr} 失败"))?;
+    handshake(addr, opened, id, pinned, client_name, client_version, prompt).await
+}
+
+/// A pairing link: try all its addresses at once; the first that answers
+/// (with the link's certificate, when it has one) is used. Returns that
+/// address (as written in the link) and what it resolved to.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_any(
+    targets: &[String],
+    id: &Identity,
+    pinned: Option<Fingerprint>,
+    client_name: &str,
+    client_version: &str,
+    prompt: Option<PairPrompt>,
+    mode: Transport,
+) -> Result<(String, SocketAddr, Link)> {
+    let mut set = tokio::task::JoinSet::new();
+    for (i, t) in targets.iter().enumerate() {
+        let (t, id) = (t.clone(), id.clone());
+        set.spawn(async move {
+            let r = async {
+                let addr = tokio::task::spawn_blocking(move || nya_transport::endpoint::resolve(&t, nya_proto::DEFAULT_PORT)).await??;
+                Ok::<_, anyhow::Error>((addr, open(addr, &id, pinned, mode, false).await?))
+            }
+            .await;
+            (i, r)
+        });
+    }
+    let mut errors = Vec::new();
+    while let Some(r) = set.join_next().await {
+        let Ok((i, r)) = r else { continue };
+        match r {
+            Ok((addr, opened)) => {
+                set.abort_all();
+                tracing::info!("pairing link: {} answered", targets[i]);
+                let link = handshake(addr, opened, id, pinned, client_name, client_version, prompt).await?;
+                return Ok((targets[i].clone(), addr, link));
+            }
+            Err(e) => errors.push(format!("{}：{e:#}", targets[i])),
+        }
+    }
+    bail!("链接里的地址都连不上（{}）", errors.join("；"))
+}
+
+/// The addresses of a pairing link to try, `preferred` (the address of a
+/// saved host with the link's certificate) first.
+pub fn invite_targets(invite: &Invite, preferred: &str) -> Vec<String> {
+    let preferred = preferred.trim();
+    let mut out: Vec<String> = Vec::with_capacity(invite.addresses.len() + 1);
+    if !preferred.is_empty() {
+        out.push(preferred.to_owned());
+    }
+    for a in &invite.addresses {
+        if !out.contains(a) {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+/// The session handshake on an opened connection (and pairing if the host asks for it).
+async fn handshake(
+    addr: SocketAddr,
+    (endpoint, conn, via_tcp): Opened,
+    id: &Identity,
+    pinned: Option<Fingerprint>,
+    client_name: &str,
+    client_version: &str,
+    prompt: Option<PairPrompt>,
+) -> Result<Link> {
     tracing::info!("connected to {addr} over {}", if via_tcp { "TCP" } else { "UDP" });
     let server_fp = peer_fingerprint(&conn).ok_or_else(|| anyhow!("被控端没有证书"))?;
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -221,6 +292,8 @@ pub async fn connect(
 /// What a reconnect replays.
 struct Params {
     addr: SocketAddr,
+    /// The address as given (from the app, or the pairing link's one that answered).
+    address: String,
     pinned: Fingerprint,
     identity: Identity,
     name: String,
@@ -247,49 +320,18 @@ enum End {
 /// The whole life of a session: resolve, connect (pairing), run, reconnect.
 pub async fn main(cfg: StartConfig, identity: Identity, sh: Arc<Shared>, mut cmds: mpsc::UnboundedReceiver<NetCmd>) {
     sh.event(Event::Connecting);
-    let address = cfg.address.clone();
-    let addr = match tokio::task::spawn_blocking(move || nya_transport::endpoint::resolve(&address, nya_proto::DEFAULT_PORT)).await {
-        Ok(Ok(a)) => a,
-        Ok(Err(e)) => return sh.event(Event::Disconnected { message: format!("{e:#}") }),
-        Err(e) => return sh.event(Event::Disconnected { message: format!("{e}") }),
-    };
-    let pinned = cfg.pinned.as_deref().and_then(Fingerprint::from_hex);
-    // The code typed when adding the host is used once; after that, ask.
-    let typed = Mutex::new(cfg.pair_code.clone().filter(|c| !c.trim().is_empty()));
-    let prompt: PairPrompt = {
-        let sh = sh.clone();
-        Arc::new(move || typed.lock().unwrap().take().or_else(|| sh.ask_pair_code()))
-    };
     let transport = Transport::parse(&cfg.transport);
-    let first = tokio::select! {
-        r = connect(addr, &identity, pinned, &cfg.client_name, &cfg.client_version, Some(prompt), transport, false) => r,
-        _ = wait_quit(&mut cmds) => return sh.event(Event::Disconnected { message: "已取消".into() }),
+    let first = match cfg.invite.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(text) => connect_invite(text, &cfg, &identity, transport, &mut cmds).await,
+        None => connect_address(&cfg, &identity, transport, &sh, &mut cmds).await,
     };
-    let link = match first {
-        Ok(l) => l,
-        Err(e) => {
-            let message = format!("{e:#}");
-            // The pin did not match: the app offers to check the host again.
-            if pinned.is_some() && message.contains(nya_transport::tls::PIN_MISMATCH) {
-                return sh.event(Event::PinChanged { message });
-            }
-            return sh.event(Event::Disconnected { message });
-        }
+    let (address, addr, link) = match first {
+        Ok(x) => x,
+        Err(e) => return sh.event(*e),
     };
-    // Connected without the saved pin and no pairing code proved who the host
-    // is: the user compares the fingerprint with the host's own display.
-    if cfg.reverify && !link.welcome.needs_pairing {
-        let (sh2, fp) = (sh.clone(), link.server_fp.to_string());
-        let ok = tokio::select! {
-            r = tokio::task::spawn_blocking(move || sh2.ask_fingerprint_ok(fp)) => r.unwrap_or(false),
-            _ = wait_quit(&mut cmds) => false,
-        };
-        if !ok {
-            return sh.event(Event::Disconnected { message: "证书指纹未确认，已取消连接".into() });
-        }
-    }
     let p = Params {
         addr,
+        address,
         pinned: link.server_fp,
         identity,
         name: cfg.client_name.clone(),
@@ -302,6 +344,85 @@ pub async fn main(cfg: StartConfig, identity: Identity, sh: Arc<Shared>, mut cmd
         tcp_hold: FIRST_TCP_HOLD,
     };
     supervise(link, p, cmds, &sh).await;
+}
+
+/// The first connection to `cfg.address`; the final event on failure.
+async fn connect_address(
+    cfg: &StartConfig,
+    identity: &Identity,
+    transport: Transport,
+    sh: &Arc<Shared>,
+    cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
+) -> Result<(String, SocketAddr, Link), Box<Event>> {
+    let address = cfg.address.clone();
+    let addr = match tokio::task::spawn_blocking(move || nya_transport::endpoint::resolve(&address, nya_proto::DEFAULT_PORT)).await {
+        Ok(Ok(a)) => a,
+        Ok(Err(e)) => return Err(Box::new(Event::Disconnected { message: format!("{e:#}") })),
+        Err(e) => return Err(Box::new(Event::Disconnected { message: format!("{e}") })),
+    };
+    let pinned = cfg.pinned.as_deref().and_then(Fingerprint::from_hex);
+    // The code typed when adding the host is used once; after that, ask.
+    let typed = Mutex::new(cfg.pair_code.clone().filter(|c| !c.trim().is_empty()));
+    let prompt: PairPrompt = {
+        let sh = sh.clone();
+        Arc::new(move || typed.lock().unwrap().take().or_else(|| sh.ask_pair_code()))
+    };
+    let first = tokio::select! {
+        r = connect(addr, identity, pinned, &cfg.client_name, &cfg.client_version, Some(prompt), transport, false) => r,
+        _ = wait_quit(cmds) => return Err(Box::new(Event::Disconnected { message: "已取消".into() })),
+    };
+    let link = match first {
+        Ok(l) => l,
+        Err(e) => {
+            let message = format!("{e:#}");
+            // The pin did not match: the app offers to check the host again.
+            if pinned.is_some() && message.contains(nya_transport::tls::PIN_MISMATCH) {
+                return Err(Box::new(Event::PinChanged { message }));
+            }
+            return Err(Box::new(Event::Disconnected { message }));
+        }
+    };
+    // Connected without the saved pin and no pairing code proved who the host
+    // is: the user compares the fingerprint with the host's own display.
+    if cfg.reverify && !link.welcome.needs_pairing {
+        let (sh2, fp) = (sh.clone(), link.server_fp.to_string());
+        let ok = tokio::select! {
+            r = tokio::task::spawn_blocking(move || sh2.ask_fingerprint_ok(fp)) => r.unwrap_or(false),
+            _ = wait_quit(cmds) => false,
+        };
+        if !ok {
+            return Err(Box::new(Event::Disconnected { message: "证书指纹未确认，已取消连接".into() }));
+        }
+    }
+    Ok((cfg.address.clone(), addr, link))
+}
+
+/// The first connection through a pairing link: all its addresses at once
+/// (`cfg.address`, a saved host with the link's certificate, first), the
+/// link's certificate pinned, pairing with the link's code.
+async fn connect_invite(
+    text: &str,
+    cfg: &StartConfig,
+    identity: &Identity,
+    transport: Transport,
+    cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
+) -> Result<(String, SocketAddr, Link), Box<Event>> {
+    let Some(invite) = Invite::parse(text) else {
+        return Err(Box::new(Event::Disconnected { message: "配对链接无效或不完整（复制时少了一部分？）".into() }));
+    };
+    let targets = invite_targets(&invite, &cfg.address);
+    tracing::info!(
+        "pairing link: {} address(es), {}",
+        targets.len(),
+        if invite.fingerprint.is_some() { "pinned" } else { "no fingerprint" }
+    );
+    let code = invite.code.clone();
+    let prompt: PairPrompt = Arc::new(move || Some(code.clone()));
+    let r = tokio::select! {
+        r = connect_any(&targets, identity, invite.fingerprint, &cfg.client_name, &cfg.client_version, Some(prompt), transport) => r,
+        _ = wait_quit(cmds) => return Err(Box::new(Event::Disconnected { message: "已取消".into() })),
+    };
+    r.map_err(|e| Box::new(Event::Disconnected { message: format!("{e:#}") }))
 }
 
 /// Returns once Quit arrives (other commands are dropped meanwhile).
@@ -362,6 +483,7 @@ async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedReceiver
         lost_since = None;
         sh.reset_video();
         sh.event(Event::Connected {
+            address: p.address.clone(),
             server_name: l.welcome.server_name.clone(),
             server_version: l.welcome.server_version.clone(),
             server_fingerprint: l.server_fp.to_hex(),
@@ -886,5 +1008,91 @@ mod tests {
         let (_ep, _conn, tcp) = open(addr, &client_id, pin, Transport::Auto, true).await.unwrap();
         assert!(tcp && start.elapsed() < HEAD_START);
         assert!(open(addr, &client_id, pin, Transport::Udp, false).await.is_err(), "no UDP there");
+    }
+
+    /// A host that asks every client for the pairing code `key`.
+    fn pairing_host(id: &Identity, key: PairingKey) -> SocketAddr {
+        let server = nya_transport::endpoint::server_endpoint("127.0.0.1:0".parse().unwrap(), id).unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_fp = id.fingerprint();
+        tokio::spawn(async move {
+            while let Some(i) = server.accept().await {
+                let key = key.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = i.await else { return };
+                    let client_fp = peer_fingerprint(&conn).unwrap();
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let hello: pb::Hello = expect_msg(&mut recv, MAX_MESSAGE_LEN).await.unwrap();
+                    let n = negotiate::negotiate(&hello, &LocalVersion::current()).unwrap();
+                    let welcome = pb::Welcome {
+                        proto_major: n.major,
+                        proto_minor: n.minor,
+                        server_name: "host".into(),
+                        server_version: "test".into(),
+                        features: n.features.iter().copied().collect(),
+                        needs_pairing: true,
+                    };
+                    write_msg(&mut send, &pb::HelloReply { reply: Some(pb::hello_reply::Reply::Welcome(welcome)) }).await.unwrap();
+                    let server_nonce = pairing::nonce();
+                    write_msg(&mut send, &ctl(Msg::AuthChallenge(pb::AuthChallenge { server_nonce: server_nonce.to_vec() }))).await.unwrap();
+                    let r: pb::ControlMsg = expect_msg(&mut recv, MAX_MESSAGE_LEN).await.unwrap();
+                    let Some(Msg::AuthResponse(r)) = r.msg else { panic!("expected AuthResponse") };
+                    let t = Transcript { server_nonce: &server_nonce, client_nonce: &r.client_nonce, server_fp, client_fp };
+                    let ok = t.verify_client(&key, &r.mac);
+                    let server_mac = if ok { t.server_mac(&key) } else { vec![] };
+                    let res = pb::AuthResult { ok, server_mac, message: "配对码错误".into() };
+                    write_msg(&mut send, &ctl(Msg::AuthResult(res))).await.unwrap();
+                    conn.closed().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A pairing link: of a dead address, another host (not the link's
+    /// certificate) and the host, the host is used, paired with the link's code.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pairing_link_finds_the_host_and_pairs() {
+        let (host_id, other_id, client_id) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let key = PairingKey::generate();
+        let host = pairing_host(&host_id, key.clone()).to_string();
+        let other = pairing_host(&other_id, key.clone()).to_string();
+        let dead = "127.0.0.1:9".to_owned();
+        let invite = Invite { name: "host".into(), addresses: vec![dead, other, host.clone()], fingerprint: Some(host_id.fingerprint()), code: key.to_code() };
+        let invite = Invite::parse(&invite.to_link()).unwrap();
+        let code = invite.code.clone();
+        let prompt: PairPrompt = Arc::new(move || Some(code.clone()));
+        let (used, addr, link) =
+            connect_any(&invite.addresses, &client_id, invite.fingerprint, "client", "0", Some(prompt), Transport::Udp).await.unwrap();
+        assert_eq!(used, host);
+        assert_eq!(addr.to_string(), host);
+        assert_eq!(link.server_fp, host_id.fingerprint());
+        assert!(link.welcome.needs_pairing);
+
+        // A stale code (the host's was regenerated): pairing fails.
+        let prompt: PairPrompt = Arc::new(|| Some(PairingKey::generate().to_code()));
+        let e = connect_any(&[host], &client_id, invite.fingerprint, "client", "0", Some(prompt), Transport::Udp).await.err().unwrap();
+        assert!(format!("{e:#}").contains("配对失败：配对码错误"), "{e:#}");
+
+        // Nothing answers.
+        let prompt: PairPrompt = Arc::new(|| None);
+        let e = connect_any(&["127.0.0.1:9".to_owned()], &client_id, invite.fingerprint, "client", "0", Some(prompt), Transport::Udp)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").starts_with("链接里的地址都连不上（127.0.0.1:9："), "{e:#}");
+    }
+
+    #[test]
+    fn saved_host_address_is_tried_first() {
+        let invite = Invite {
+            name: String::new(),
+            addresses: vec!["10.0.0.2:47100".into(), "frp.example.com:7000".into()],
+            fingerprint: None,
+            code: PairingKey::generate().to_code(),
+        };
+        assert_eq!(invite_targets(&invite, ""), invite.addresses);
+        assert_eq!(invite_targets(&invite, "frp.example.com:7000"), ["frp.example.com:7000", "10.0.0.2:47100"]);
+        assert_eq!(invite_targets(&invite, "100.64.0.2"), ["100.64.0.2", "10.0.0.2:47100", "frp.example.com:7000"]);
     }
 }

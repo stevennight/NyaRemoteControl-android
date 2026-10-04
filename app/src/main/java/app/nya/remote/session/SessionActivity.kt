@@ -35,6 +35,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import app.nya.remote.BuildConfig
 import app.nya.remote.core.CoreEvent
 import app.nya.remote.core.NativeCore
+import app.nya.remote.core.PairingLink
 import app.nya.remote.core.StartConfig
 import app.nya.remote.data.AppConfig
 import app.nya.remote.data.ConfigStore
@@ -70,8 +71,14 @@ class SessionActivity : ComponentActivity(), SessionActions {
     private lateinit var hosts: HostStore
     private lateinit var configStore: ConfigStore
     private lateinit var config: AppConfig
-    /** The host's address (saved hosts are matched by it). */
+    /**
+     * The host's address (saved hosts are matched by it). With a pairing link:
+     * a saved host's address to try first, or empty, until the link's address
+     * that answered is known.
+     */
     private lateinit var address: String
+    /** A pairing link to connect with, until the first connection succeeds. */
+    private var invite: PairingLink? = null
     /** Name for a host that is not saved yet (from the add dialog). */
     private var newName: String? = null
     /** Connect once without the saved pin (the user asked to check the host again). */
@@ -128,7 +135,8 @@ class SessionActivity : ComponentActivity(), SessionActions {
         configStore = ConfigStore(this)
         config = configStore.load()
         address = intent.getStringExtra(EXTRA_ADDRESS)?.trim().orEmpty()
-        if (address.isEmpty()) {
+        invite = PairingLink.find(intent.getStringExtra(EXTRA_INVITE))
+        if (address.isEmpty() && invite == null) {
             finish()
             return
         }
@@ -136,7 +144,7 @@ class SessionActivity : ComponentActivity(), SessionActions {
         val book = hosts.book()
         val settings = book.settingsFor(address, config.defaults)
         ui = SessionUi(settings, config.showStats, config.showGuideOnConnect)
-        ui.hostName = book.byAddress(address)?.displayName ?: newName ?: address
+        ui.hostName = book.byAddress(address)?.displayName ?: newName ?: invite?.label ?: address
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) {
@@ -285,9 +293,11 @@ class SessionActivity : ComponentActivity(), SessionActions {
         val book = hosts.book()
         val saved = book.byAddress(address)
         val s = sd
+        val link = invite
         val start = StartConfig(
             address = address,
-            pinned = if (reverify) null else saved?.fingerprint,
+            invite = link?.link,
+            pinned = if (reverify || link != null) null else saved?.fingerprint,
             clientName = config.effectiveClientName,
             clientVersion = BuildConfig.VERSION_NAME,
             decoders = decoders.map { it.cap() } + decoders.filter { it.tenBit && hdrCapable() }.map { it.tenBitCap() },
@@ -295,7 +305,7 @@ class SessionActivity : ComponentActivity(), SessionActions {
             stream = currentStreamOptions(),
             downloadDir = Downloads.receiveDir(this).absolutePath,
             shares = if (Shares.accessGranted()) s.sharedFolders else emptyList(),
-            reverify = reverify,
+            reverify = reverify && link == null,
             transport = s.transport,
         )
         ui.status = Status.Connecting
@@ -391,6 +401,11 @@ class SessionActivity : ComponentActivity(), SessionActions {
         keys.textInput = e.textInput
         clipboard.images = e.clipboardImage
         clipboard.files = e.clipboardFiles
+        // A pairing link: the host is saved under its address that answered.
+        if (invite != null) {
+            if (e.address.isNotBlank()) address = e.address
+            invite = null
+        }
         // Saved (or added) under the name the host gives itself unless named here.
         val wasSaved = hosts.book().byAddress(address) != null
         val book = hosts.change { b ->
@@ -1028,9 +1043,21 @@ class SessionActivity : ComponentActivity(), SessionActions {
     companion object {
         const val EXTRA_ADDRESS = "address"
         const val EXTRA_NAME = "name"
+        const val EXTRA_INVITE = "invite"
 
         /** Connect to [address]; [name] names a host that is not saved yet. */
         fun intent(context: Context, address: String, name: String?) =
             Intent(context, SessionActivity::class.java).putExtra(EXTRA_ADDRESS, address).putExtra(EXTRA_NAME, name)
+
+        /**
+         * Connect with a pairing link (paired with its code, saved under the
+         * address that answers); [savedAddress]: a saved host with the link's
+         * certificate, tried first; [name] names a new host.
+         */
+        fun intent(context: Context, link: PairingLink, savedAddress: String?, name: String?) =
+            Intent(context, SessionActivity::class.java)
+                .putExtra(EXTRA_INVITE, link.link)
+                .putExtra(EXTRA_ADDRESS, savedAddress.orEmpty())
+                .putExtra(EXTRA_NAME, name)
     }
 }

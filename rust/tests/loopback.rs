@@ -233,6 +233,7 @@ fn pairs_streams_and_resyncs_on_gaps() {
         }],
         reverify: false,
         transport: "udp".into(),
+        invite: None,
     };
     let session = Session::start(&dir, cfg).unwrap();
 
@@ -328,6 +329,7 @@ fn changed_certificate_is_reported_then_verified_by_fingerprint() {
         shares: vec![],
         reverify,
         transport: String::new(),
+        invite: None,
     };
 
     // Pinned to another certificate: not a plain failure, the app can re-check.
@@ -352,6 +354,58 @@ fn changed_certificate_is_reported_then_verified_by_fingerprint() {
         }
         drop(s);
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A pairing link through the session: of a dead address, another host and
+/// the link's host, the link's host is used and reported, so the app saves it
+/// under that address.
+#[test]
+fn pairing_link_connects_to_the_address_that_answers() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (host_id, other_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let server = |id: &Identity| {
+        let endpoint = rt.block_on(async { nya_transport::endpoint::server_endpoint("127.0.0.1:0".parse().unwrap(), id) }).unwrap();
+        let addr = endpoint.local_addr().unwrap().to_string();
+        rt.spawn(known_client_host(endpoint));
+        addr
+    };
+    let (host, other) = (server(&host_id), server(&other_id));
+    let link = nya_transport::invite::Invite {
+        name: "known".into(),
+        addresses: vec!["127.0.0.1:9".into(), other, host.clone()],
+        fingerprint: Some(host_id.fingerprint()),
+        code: PairingKey::generate().to_code(),
+    }
+    .to_link();
+    let dir = std::env::temp_dir().join(format!("nya-android-invite-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = |invite: &str| StartConfig {
+        address: String::new(),
+        pinned: None,
+        pair_code: None,
+        client_name: "test phone".into(),
+        client_version: "0.0.0".into(),
+        decoders: vec![],
+        max_fps: 60,
+        stream: StreamOptions::default(),
+        download_dir: None,
+        shares: vec![],
+        reverify: false,
+        transport: "udp".into(),
+        invite: Some(invite.into()),
+    };
+    let s = Session::start(&dir, cfg(&link)).unwrap();
+    let Event::Connected { address, server_fingerprint, .. } = wait_event(&s, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };
+    assert_eq!(address, host);
+    assert_eq!(server_fingerprint, host_id.fingerprint().to_hex());
+    s.stop();
+    drop(s);
+
+    let s = Session::start(&dir, cfg("nyaremote://pair?v=1&a=127.0.0.1:9")).unwrap();
+    let Event::Disconnected { message } = wait_event(&s, |e| matches!(e, Event::Disconnected { .. })) else { unreachable!() };
+    assert!(message.contains("配对链接无效"), "{message}");
+    drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -534,6 +588,7 @@ fn session_over_tcp_with_file_channel_and_cancels() {
         shares: vec![],
         reverify: false,
         transport: "tcp".into(),
+        invite: None,
     };
     let session = Session::start(&dir, cfg).unwrap();
     let Event::Connected { tcp, .. } = wait_event(&session, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };

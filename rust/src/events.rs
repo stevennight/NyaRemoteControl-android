@@ -11,6 +11,9 @@ pub enum Event {
     /// The host wants the pairing code; answer with `providePairCode`.
     NeedPairing,
     Connected {
+        /// The address connected to: as given, or the pairing link's address
+        /// that answered (the host is saved under it).
+        address: String,
         server_name: String,
         server_version: String,
         /// Hex fingerprint to pin for later connections.

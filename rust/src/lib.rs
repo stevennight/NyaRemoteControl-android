@@ -74,6 +74,16 @@ pub extern "system" fn Java_app_nya_remote_core_NativeCore_start<'l>(
     }
 }
 
+/// A pairing link found in `text` (pasted, scanned, opened) as JSON
+/// `{"name","addresses","fingerprint","link"}`, or null. No session needed.
+#[no_mangle]
+pub extern "system" fn Java_app_nya_remote_core_NativeCore_parseInvite<'l>(mut env: JNIEnv<'l>, _cls: JClass<'l>, text: JString<'l>) -> jstring {
+    let text = string(&mut env, &text).unwrap_or_default();
+    let Some(info) = options::InviteInfo::find(&text) else { return std::ptr::null_mut() };
+    let json = serde_json::to_string(&info).unwrap_or_default();
+    env.new_string(json).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 /// Next event as JSON, or null after `timeout_ms`.
 #[no_mangle]
 pub extern "system" fn Java_app_nya_remote_core_NativeCore_pollEvent<'l>(

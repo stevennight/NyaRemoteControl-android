@@ -14,6 +14,12 @@ object NativeCore {
     /** Starts connecting at once; progress arrives as events. Throws on bad config. */
     @JvmStatic external fun start(dataDir: String, configJson: String): Long
 
+    /**
+     * A pairing link found in [text] as JSON `{"name","addresses","fingerprint","link"}`
+     * (see [PairingLink]), or null. Needs no session.
+     */
+    @JvmStatic external fun parseInvite(text: String): String?
+
     /** Next event as JSON, or null after [timeoutMs]. */
     @JvmStatic external fun pollEvent(handle: Long, timeoutMs: Int): String?
 

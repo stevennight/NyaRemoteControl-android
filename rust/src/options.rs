@@ -38,6 +38,33 @@ pub struct StartConfig {
     /// too much) | "udp" | "tcp" (QUIC over TCP).
     #[serde(default)]
     pub transport: String,
+    /// A pairing link (`nyaremote://pair?...`): connect to the first of its
+    /// addresses that answers (`address`, if not empty, is tried too, as the
+    /// first: a saved host with the link's certificate), pinning the link's
+    /// certificate and pairing with its code. `pinned` / `pairCode` / `reverify`
+    /// are not used then.
+    #[serde(default)]
+    pub invite: Option<String>,
+}
+
+/// What the app shows of a pairing link before connecting (`NativeCore.parseInvite`).
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteInfo {
+    pub name: String,
+    pub addresses: Vec<String>,
+    /// The host's certificate (hex), when the link has it.
+    pub fingerprint: Option<String>,
+    /// The link, normalised (handed back in `StartConfig.invite`).
+    pub link: String,
+}
+
+impl InviteInfo {
+    /// A pairing link somewhere in `text` (pasted, scanned, opened).
+    pub fn find(text: &str) -> Option<Self> {
+        let i = nya_transport::invite::Invite::parse(text)?;
+        Some(Self { name: i.name.clone(), addresses: i.addresses.clone(), fingerprint: i.fingerprint.map(|f| f.to_hex()), link: i.to_link() })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -245,6 +272,35 @@ mod tests {
         let vs = &s.display_setup.unwrap().virtual_screens[0];
         assert_eq!((vs.width, vs.height, vs.scale_percent), (2400, 1080, 150));
         assert_eq!(s.config.unwrap().mode, pb::StreamMode::Office as i32);
+    }
+
+    #[test]
+    fn pairing_link_info() {
+        use nya_transport::invite::Invite;
+        use nya_transport::pairing::PairingKey;
+        let fp = nya_transport::Fingerprint([0x5a; 32]);
+        let link = Invite {
+            name: "书房".into(),
+            addresses: vec!["192.168.1.9:47100".into(), "frp.example.com:7000".into()],
+            fingerprint: Some(fp),
+            code: PairingKey::generate().to_code(),
+        }
+        .to_link();
+        let i = InviteInfo::find(&format!("扫这个：{link} 。")).unwrap();
+        assert_eq!(i.name, "书房");
+        assert_eq!(i.addresses, ["192.168.1.9:47100", "frp.example.com:7000"]);
+        assert_eq!(i.fingerprint, Some(fp.to_hex()));
+        assert_eq!(i.link, link);
+        let json = serde_json::to_string(&i).unwrap();
+        assert!(json.contains(r#""addresses":["192.168.1.9:47100""#), "{json}");
+        assert_eq!(InviteInfo::find("192.168.1.9"), None);
+        assert_eq!(InviteInfo::find("nyaremote://pair?a=1.2.3.4"), None, "no code");
+        // The config carries the link.
+        let c: StartConfig = serde_json::from_str(&format!(
+            r#"{{"address": "", "clientName": "P", "clientVersion": "0", "stream": {{}}, "invite": "{link}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(c.invite.as_deref(), Some(link.as_str()));
     }
 
     #[test]

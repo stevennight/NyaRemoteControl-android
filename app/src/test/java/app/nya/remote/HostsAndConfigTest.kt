@@ -1,6 +1,9 @@
 package app.nya.remote
 
 import android.content.SharedPreferences
+import app.nya.remote.core.CoreEvent
+import app.nya.remote.core.PairingLink
+import app.nya.remote.core.forLink
 import app.nya.remote.data.ConfigStore
 import app.nya.remote.data.ConnSettings
 import app.nya.remote.data.ControlMode
@@ -16,6 +19,32 @@ import org.junit.Test
 /** Host names and per-host settings, as the Windows client's config.rs tests them; settings of 0.1.x. */
 class HostsAndConfigTest {
     private fun HostBook.connect(address: String, name: String, fp: String, now: Long) = connected(address, name, fp, fp.take(4), now).first
+
+    /** Pairing links as the core describes them (`NativeCore.parseInvite`), and the saved host they belong to. */
+    @Test
+    fun pairingLinks() {
+        val json = """{"name":"书房","addresses":["192.168.1.9:47100","frp.example.com:7000"],"fingerprint":"AB12","link":"nyaremote://pair?v=1&a=192.168.1.9:47100&c=X"}"""
+        val l = PairingLink.fromJson(json)!!
+        assertEquals("书房", l.label)
+        assertEquals(listOf("192.168.1.9:47100", "frp.example.com:7000"), l.addresses)
+        assertEquals("192.168.1.9:47100", l.copy(name = "").label)
+        assertNull(PairingLink.fromJson("""{"name":"x","addresses":[],"link":"nyaremote://pair"}"""))
+        assertNull(PairingLink.fromJson("not json"))
+        assertTrue(PairingLink.mayContain("看这个 NyaRemote://pair?v=1"))
+        assertFalse(PairingLink.mayContain("100.64.0.2"))
+        assertNull(PairingLink.find("100.64.0.2"))
+        // The saved host with the link's certificate (any case).
+        var b = HostBook(emptyList()).connect("100.64.0.2", "pc", "ab12", 1)
+        b = b.connect("10.0.0.3", "other", "cd34", 1)
+        assertEquals("100.64.0.2", b.forLink(l)!!.address)
+        assertNull(b.forLink(l.copy(fingerprint = null)))
+        assertNull(b.forLink(l.copy(fingerprint = "ef56")))
+        // The address that answered comes back with the connected event.
+        val c = CoreEvent.parse(
+            """{"type":"connected","address":"frp.example.com:7000","serverName":"pc","serverVersion":"0.9","serverFingerprint":"ab","serverFingerprintShort":"AB","textInput":true,"fileTransfer":true,"gamepad":false}""",
+        ) as CoreEvent.Connected
+        assertEquals("frp.example.com:7000", c.address)
+    }
 
     @Test
     fun namesFollowTheHostUnlessRenamed() {

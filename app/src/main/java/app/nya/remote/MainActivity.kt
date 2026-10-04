@@ -1,14 +1,18 @@
 package app.nya.remote
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,6 +38,8 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -42,14 +48,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import app.nya.remote.core.PairingLink
+import app.nya.remote.core.forLink
 import app.nya.remote.data.Host
 import app.nya.remote.session.SessionActivity
 import app.nya.remote.ui.AboutScreen
 import app.nya.remote.ui.ConnSettingsScreen
 import app.nya.remote.ui.DeviceActions
 import app.nya.remote.ui.DevicesScreen
+import app.nya.remote.ui.LinkConfirmDialog
 import app.nya.remote.ui.LauncherModel
 import app.nya.remote.ui.NyaTheme
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 /** The launcher: devices, connection settings, about (the Windows client's main page, for a phone). */
 class MainActivity : ComponentActivity(), DeviceActions {
@@ -65,14 +76,44 @@ class MainActivity : ComponentActivity(), DeviceActions {
     private val page = mutableStateOf(Page.DEVICES)
     private val scope = mutableStateOf<String?>(null)
 
+    /** A `nyaremote://` link opened from another app, waiting for the user's yes. */
+    private val offered = mutableStateOf<PairingLink?>(null)
+    /** An error shown as a dialog (not a pairing QR code…). */
+    private val problem = mutableStateOf<String?>(null)
+
+    private val scanner = registerForActivityResult(ScanContract()) { r -> onScanned(r.contents) }
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) launchScanner() else Toast.makeText(this, "没有相机权限，无法扫码", Toast.LENGTH_LONG).show()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         model = LauncherModel(this)
         savedInstanceState?.getString("page")?.let { p -> Page.entries.find { it.name == p }?.let { page.value = it } }
         scope.value = savedInstanceState?.getString("scope")
+        offered.value = PairingLink.find(savedInstanceState?.getString("offered"))
+        problem.value = savedInstanceState?.getString("problem")
+        if (savedInstanceState == null) handleLink(intent)
         setContent {
             NyaTheme {
+                offered.value?.let { l ->
+                    LinkConfirmDialog(
+                        l,
+                        onConnect = {
+                            offered.value = null
+                            connectLink(l)
+                        },
+                        onDismiss = { offered.value = null },
+                    )
+                }
+                problem.value?.let { m ->
+                    AlertDialog(
+                        onDismissRequest = { problem.value = null },
+                        text = { Text(m) },
+                        confirmButton = { TextButton(onClick = { problem.value = null }) { Text("知道了") } },
+                    )
+                }
                 BackHandler(page.value != Page.DEVICES) { page.value = Page.DEVICES }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
                     val wide = maxWidth >= 720.dp
@@ -144,6 +185,28 @@ class MainActivity : ComponentActivity(), DeviceActions {
         super.onSaveInstanceState(outState)
         outState.putString("page", page.value.name)
         outState.putString("scope", scope.value)
+        outState.putString("offered", offered.value?.link)
+        outState.putString("problem", problem.value)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLink(intent)
+    }
+
+    /** Opened through a `nyaremote://pair?…` link (browser, chat app): ask first, then connect. */
+    private fun handleLink(intent: Intent?) {
+        val data = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
+        if (!data.scheme.equals(PairingLink.SCHEME, ignoreCase = true)) return
+        // Not again after the activity is recreated from history.
+        setIntent(Intent(intent).setAction(Intent.ACTION_MAIN).setData(null))
+        val link = PairingLink.find(data.toString())
+        if (link == null) {
+            problem.value = "配对链接无效或不完整（复制时少了一部分？）"
+            return
+        }
+        page.value = Page.DEVICES
+        offered.value = link
     }
 
     override fun onResume() {
@@ -155,9 +218,53 @@ class MainActivity : ComponentActivity(), DeviceActions {
 
     override fun connect(address: String, name: String?) {
         if (address.isBlank()) return
+        // A pasted pairing link: pair with its code while connecting.
+        PairingLink.find(address)?.let { return connectLink(it, name) }
+        if (PairingLink.mayContain(address)) {
+            problem.value = "配对链接无效或不完整（复制时少了一部分？）"
+            return
+        }
         // A saved host may also be picked by its name.
         val host = model.book.hosts.find { it.address == address || it.name == address }
         startActivity(SessionActivity.intent(this, host?.address ?: address, if (host == null) name else null))
+    }
+
+    override fun connectLink(link: PairingLink, name: String?) {
+        // A saved host with the link's certificate: its address first, its settings.
+        val saved = model.book.forLink(link)
+        startActivity(SessionActivity.intent(this, link, saved?.address, if (saved == null) name else null))
+    }
+
+    override fun scanQr() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchScanner()
+        } else {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchScanner() {
+        val options = ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt("扫描被控端“本机”页上的配对二维码")
+            .setBeepEnabled(false)
+            .setOrientationLocked(false)
+        try {
+            scanner.launch(options)
+        } catch (e: Exception) {
+            problem.value = "无法打开相机：${e.message}"
+        }
+    }
+
+    /** A scanned QR code (null: cancelled): connect right away, the user just chose this host. */
+    private fun onScanned(text: String?) {
+        if (text.isNullOrBlank()) return
+        val link = PairingLink.find(text)
+        if (link == null) {
+            problem.value = if (PairingLink.mayContain(text)) "配对二维码里的链接无效或不完整" else "不是 NyaRemoteControl 配对二维码"
+            return
+        }
+        connectLink(link)
     }
 
     override fun hostSettings(h: Host) {

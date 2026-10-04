@@ -65,6 +65,11 @@ data class StartConfig(
     val reverify: Boolean = false,
     /** Connection mode: "auto" / "udp" / "tcp". */
     val transport: String = "auto",
+    /**
+     * A pairing link ([PairingLink.link]): its addresses are tried at once
+     * ([address], if not empty, too and first), pairing with its code.
+     */
+    val invite: String? = null,
 )
 
 data class HostDisplay(
@@ -130,6 +135,8 @@ sealed interface CoreEvent {
         val virtualDisplay: Boolean = false,
         /** This connection is QUIC over TCP (else UDP). */
         val tcp: Boolean = false,
+        /** The address connected to; with a pairing link, the one that answered. */
+        val address: String = "",
     ) : CoreEvent
     data class Reconnecting(val message: String) : CoreEvent
     data class Disconnected(val message: String) : CoreEvent
@@ -202,7 +209,7 @@ sealed interface CoreEvent {
                     s("serverName"), s("serverVersion"), s("serverFingerprint"), s("serverFingerprintShort"),
                     b("textInput"), b("fileTransfer"), b("gamepad"),
                     b("clipboardImage"), b("clipboardFiles"), b("microphone"), b("folderMount"), b("print"), b("usb"), b("hdr"),
-                    b("virtualDisplay"), b("tcp"),
+                    b("virtualDisplay"), b("tcp"), s("address"),
                 )
                 "reconnecting" -> Reconnecting(s("message"))
                 "disconnected" -> Disconnected(s("message"))
