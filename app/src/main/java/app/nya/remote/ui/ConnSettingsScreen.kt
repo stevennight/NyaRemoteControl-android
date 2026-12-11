@@ -88,6 +88,7 @@ val bitratePolicies: List<Triple<String, String, String>> get() = POLICIES
 
 /** Connection modes, in a session too. */
 val connectionModes: List<Triple<String, String, String>> get() = CONNECTIONS
+val routeModes: List<Triple<String, String, String>> get() = ROUTE_MODES
 
 private enum class Preset { ASIS, EXTEND, PRIVATE }
 
@@ -157,7 +158,7 @@ fun ConnSettingsScreen(model: LauncherModel, scope: String?, onScope: (String?) 
             }
 
             DisplayCard(d, ::set)
-            PictureCard(d, bitrateMode, { bitrateMode = it }, ::set)
+            PictureCard(d, bitrateMode, { bitrateMode = it }, model.config.relays, ::set)
             Group(title = "声音与外设") {
                 SwitchField("播放被控端声音", checked = d.audio) { v -> set { it.copy(audio = v) } }
                 SwitchField("同步剪贴板", "被控端复制的文字和图片自动复制到手机，复制的文件提示保存", d.clipboard) { v -> set { it.copy(clipboard = v) } }
@@ -302,7 +303,13 @@ private fun PresetPicture(p: Preset) {
 }
 
 @Composable
-private fun PictureCard(d: ConnSettings, bitrateMode: String, onBitrateMode: (String) -> Unit, set: ((ConnSettings) -> ConnSettings) -> Unit) {
+private fun PictureCard(
+    d: ConnSettings,
+    bitrateMode: String,
+    onBitrateMode: (String) -> Unit,
+    relays: List<app.nya.remote.core.RelayNodeConfig>,
+    set: ((ConnSettings) -> ConnSettings) -> Unit,
+) {
     Group(title = "画面") {
         Field("模式", "办公：文字清晰，静止时补发清晰帧 · 游戏：高帧率、低延迟", stacked = true) {
             Seg(listOf("office" to "办公", "game" to "游戏"), d.mode) { v -> set { it.copy(mode = v) } }
@@ -338,6 +345,17 @@ private fun PictureCard(d: ConnSettings, bitrateMode: String, onBitrateMode: (St
         }
         Field("寻址路径", ROUTE_MODES.find { it.first == d.routeMode }?.third, stacked = true) {
             Select(ROUTE_MODES.map { it.first to it.second }, d.routeMode) { v -> set { it.copy(routeMode = v) } }
+        }
+        val usableRelays = relays.filter { it.enabled && it.server.isNotBlank() && it.token.isNotBlank() }
+        if (usableRelays.isNotEmpty() && d.routeMode != "direct") {
+            Field(
+                "中继服务器",
+                if (d.routeMode == "relay") "强制中继时使用的服务器；自动则会选择最快连通的节点" else "P2P 打洞未通需要中继兜底时优先使用的服务器",
+                stacked = true,
+            ) {
+                val opts = listOf("" to "自动（延迟最低）") + usableRelays.map { it.server to it.server }
+                Select(opts, d.preferredRelay) { v -> set { it.copy(preferredRelay = v) } }
+            }
         }
         Field("连接方式", CONNECTIONS.find { it.first == d.transport }?.third, stacked = true) {
             Select(CONNECTIONS.map { it.first to it.second }, d.transport) { v -> set { it.copy(transport = v) } }

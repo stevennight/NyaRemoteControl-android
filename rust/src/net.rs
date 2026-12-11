@@ -80,6 +80,7 @@ pub struct Link {
     pub path: nya_transport::PathKind,
     pub direct_addr: Option<SocketAddr>,
     pub keepalive: Option<Arc<dyn Send + Sync>>,
+    pub p2p_fallback_notice: Option<String>,
 }
 
 /// How a session travels (setting `transport`).
@@ -201,6 +202,7 @@ pub async fn connect_plan(
     link.path = opened.path;
     link.direct_addr = opened.direct_addr;
     link.keepalive = opened.keepalive;
+    link.p2p_fallback_notice = opened.p2p_fallback_notice;
     Ok((addr, link))
 }
 
@@ -342,6 +344,7 @@ async fn handshake(
         path,
         direct_addr: Some(addr),
         keepalive: None,
+        p2p_fallback_notice: None,
     })
 }
 
@@ -353,6 +356,7 @@ struct Params {
     direct_targets: Vec<String>,
     relays: Vec<nya_transport::RelayNodeConfig>,
     route_mode: nya_transport::RouteMode,
+    preferred_relay: String,
     pinned: Fingerprint,
     identity: Identity,
     name: String,
@@ -374,6 +378,8 @@ enum End {
     Lost(String),
     /// Reconnect over TCP (`true`) or UDP, for this reason.
     Switch(bool, String),
+    /// Reconnect with updated route mode / preferred relay.
+    SwitchRoute(String),
 }
 
 /// The whole life of a session: resolve, connect (pairing), run, reconnect.
@@ -400,6 +406,7 @@ pub async fn main(cfg: StartConfig, identity: Identity, sh: Arc<Shared>, mut cmd
         direct_targets,
         relays: cfg.relays.clone(),
         route_mode: nya_transport::RouteMode::parse(&cfg.route_mode),
+        preferred_relay: cfg.preferred_relay.clone(),
         pinned: link.server_fp,
         identity,
         name: cfg.client_name.clone(),
@@ -449,6 +456,7 @@ async fn connect_address(
         pinned,
         relays: cfg.relays.clone(),
         route_mode: nya_transport::RouteMode::parse(&cfg.route_mode),
+        preferred_relay: (!cfg.preferred_relay.trim().is_empty()).then(|| cfg.preferred_relay.clone()),
         transport: transport.to_pref(false),
     };
     let first = tokio::select! {
@@ -508,6 +516,7 @@ async fn connect_invite(
             pinned: invite.fingerprint,
             relays: cfg.relays.clone(),
             route_mode: nya_transport::RouteMode::Auto,
+            preferred_relay: (!cfg.preferred_relay.trim().is_empty()).then(|| cfg.preferred_relay.clone()),
             transport: transport.to_pref(false),
         };
         let r = tokio::select! {
@@ -563,6 +572,7 @@ async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedReceiver
                     pinned: Some(p.pinned),
                     relays: p.relays.clone(),
                     route_mode: p.route_mode,
+                    preferred_relay: (!p.preferred_relay.trim().is_empty()).then(|| p.preferred_relay.clone()),
                     transport: tr.to_pref(prefer_tcp),
                 };
                 match connect_plan(plan, &p.identity, &p.name, &p.version, None).await {
@@ -582,7 +592,15 @@ async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedReceiver
                             c = cmds.recv() => match c {
                                 Some(NetCmd::Quit) | None => return sh.event(Event::Disconnected { message: "已断开".into() }),
                                 Some(NetCmd::Control(m)) => track(&mut p, &m),
-                                Some(NetCmd::SetTransport(t)) => p.transport = t,
+                                Some(NetCmd::SetTransport(t)) => {
+                                    p.transport = t;
+                                    break;
+                                }
+                                Some(NetCmd::SetRoute { route_mode, preferred_relay }) => {
+                                    p.route_mode = route_mode;
+                                    p.preferred_relay = preferred_relay;
+                                    break;
+                                }
                                 _ => {}
                             }
                         }
@@ -613,6 +631,9 @@ async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedReceiver
             virtual_display: l.neg.has(Feature::VirtualDisplay),
             tcp: l.via_tcp,
             path_label: l.path.label(),
+            path_short: l.path.short_label(),
+            relay_server: l.path.relay_server().unwrap_or("").to_string(),
+            p2p_fallback_notice: l.p2p_fallback_notice.clone().unwrap_or_default(),
             direct_addr: l.direct_addr.map(|a| a.to_string()).unwrap_or_default(),
         });
         match run(l, &mut p, &mut cmds, sh).await {
@@ -632,6 +653,10 @@ async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedReceiver
                 }
                 next = Some(if tcp { Transport::Tcp } else { Transport::Udp });
                 sh.event(Event::Reconnecting { message: format!("{why}，正在改用 {}", if tcp { "TCP" } else { "UDP" }) });
+            }
+            End::SwitchRoute(why) => {
+                tracing::info!("switching route: {why}");
+                sh.event(Event::Reconnecting { message: why });
             }
         }
     }
@@ -914,6 +939,14 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
                         Transport::Tcp if !via_tcp => break End::Switch(true, "已选择 TCP".into()),
                         Transport::Udp if via_tcp => break End::Switch(false, "已选择 UDP".into()),
                         _ => {}
+                    }
+                }
+                Some(NetCmd::SetRoute { route_mode, preferred_relay }) => {
+                    if p.route_mode != route_mode || p.preferred_relay != preferred_relay {
+                        p.route_mode = route_mode;
+                        p.preferred_relay = preferred_relay;
+                        conn.close(0u32.into(), b"switch_route");
+                        break End::SwitchRoute("正在切换连接路径…".into());
                     }
                 }
                 Some(NetCmd::SetShares(s)) => {

@@ -35,6 +35,11 @@ pub enum NetCmd {
     CancelTransfer(u64),
     /// Connection mode changed: reconnect if needed.
     SetTransport(crate::net::Transport),
+    /// Routing path or preferred relay changed: reconnect immediately.
+    SetRoute {
+        route_mode: nya_transport::RouteMode,
+        preferred_relay: String,
+    },
     Quit,
 }
 

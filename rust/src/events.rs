@@ -36,6 +36,12 @@ pub enum Event {
         tcp: bool,
         /// Human-readable path description ("UDP 直连" / "P2P 打洞" / "中继 UDP ...").
         path_label: String,
+        /// Short path label for status bar / title.
+        path_short: String,
+        /// Active relay server address when relayed (else empty).
+        relay_server: String,
+        /// Non-empty when P2P hole-punching failed and fell back to relay.
+        p2p_fallback_notice: String,
         /// Real direct `IP:Port` if connected directly (cached for offline LAN fallback).
         direct_addr: String,
     },

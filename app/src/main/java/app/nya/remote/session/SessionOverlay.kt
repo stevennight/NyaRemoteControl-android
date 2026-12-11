@@ -124,6 +124,9 @@ class SessionUi(settings: ConnSettings, showStats: Boolean, showGuideOnConnect: 
     var viaTcp by mutableStateOf<Boolean?>(null)
     /** Human-readable path description ("UDP 直连" / "P2P 打洞" / "中继 UDP ..."). */
     var pathLabel by mutableStateOf("")
+    var pathShort by mutableStateOf("")
+    var activeRelayServer by mutableStateOf("")
+    var availableRelays by mutableStateOf<List<String>>(emptyList())
     var role by mutableStateOf<CoreEvent.Role?>(null)
     /** Short message while something changes ("正在切换到游戏模式…"); cleared when the stream (re)starts. */
     var notice by mutableStateOf("")
@@ -167,6 +170,8 @@ interface SessionActions {
     fun setPolicy(policy: String)
     /** Connection mode "auto" / "udp" / "tcp". */
     fun setTransport(mode: String)
+    /** Routing mode "auto" / "direct" / "p2p" / "relay" and preferred relay server. */
+    fun setRoute(routeMode: String, preferredRelay: String)
     fun setShowStats(show: Boolean)
     fun setShowGuideOnConnect(show: Boolean)
     fun sendSas()
@@ -556,6 +561,38 @@ private fun SidePanel(ui: SessionUi, actions: SessionActions) {
                 Seg(connectionModes.map { it.first to it.second }, ui.settings.transport) { actions.setTransport(it) }
             }
             Text(connectionModes.find { it.first == ui.settings.transport }?.third.orEmpty(), fontSize = 12.sp, color = muted, modifier = Modifier.padding(top = 6.dp))
+            Label("寻址路径", Modifier.padding(top = 12.dp))
+            Box(Modifier.padding(top = 8.dp)) {
+                val routeSegs = if (ui.availableRelays.isNotEmpty()) {
+                    listOf("auto" to "自动", "direct" to "直连", "p2p" to "P2P", "relay" to "中继")
+                } else {
+                    listOf("auto" to "自动", "direct" to "直连")
+                }
+                Seg(routeSegs, ui.settings.routeMode) { actions.setRoute(it, ui.settings.preferredRelay) }
+            }
+            Text(
+                app.nya.remote.ui.routeModes.find { it.first == ui.settings.routeMode }?.third.orEmpty(),
+                fontSize = 12.sp,
+                color = muted,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            if (ui.availableRelays.isNotEmpty() && ui.settings.routeMode != "direct") {
+                Label("中继服务器", Modifier.padding(top = 12.dp))
+                Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Choice("自动（延迟最低）", ui.settings.preferredRelay.isBlank(), Modifier.fillMaxWidth()) {
+                        actions.setRoute(ui.settings.routeMode, "")
+                    }
+                    for (srv in ui.availableRelays) {
+                        val isCurrent = ui.activeRelayServer.equals(srv, ignoreCase = true) ||
+                            ui.activeRelayServer.equals("$srv:47101", ignoreCase = true)
+                        val label = if (isCurrent) "$srv（当前）" else srv
+                        Choice(label, ui.settings.preferredRelay.equals(srv, ignoreCase = true), Modifier.fillMaxWidth()) {
+                            val targetMode = if (ui.settings.routeMode == "direct") "relay" else ui.settings.routeMode
+                            actions.setRoute(targetMode, srv)
+                        }
+                    }
+                }
+            }
             Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Tile("还原缩放", Modifier.weight(1f)) {
                     ui.panelOpen = false
@@ -635,6 +672,10 @@ private fun Header(ui: SessionUi, actions: SessionActions) {
     ) {
         Text(ui.hostName.ifBlank { "远程主机" }, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         val s = ui.stats
+        val pathBadge = ui.pathShort.ifBlank { ui.pathLabel }
+        if (pathBadge.isNotBlank()) {
+            Text(pathBadge, color = Color(0xEEFFFFFF), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (s != null) {
                 Box(Modifier.size(8.dp).clip(CircleShape).background(latencyColor(s.latencyMs)))

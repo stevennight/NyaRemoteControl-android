@@ -84,6 +84,7 @@ object NativeCore {
 
     /** Connection mode "auto" / "udp" / "tcp"; reconnects when the connection has to move. */
     @JvmStatic external fun setTransport(handle: Long, mode: String)
+    @JvmStatic external fun setRoute(handle: Long, routeMode: String, preferredRelay: String)
 
     /** Files copied on the phone (paths of copies in the app's cache, JSON array), offered for pasting on the host. */
     @JvmStatic external fun clipboardFiles(handle: Long, pathsJson: String)

@@ -33,6 +33,8 @@ data class ConnSettings(
     val videoTransport: String = "auto",
     /** Routing path preference: "auto" | "direct" | "p2p" | "relay". */
     val routeMode: String = "auto",
+    /** Preferred relay server address ("" = auto / lowest RTT). */
+    val preferredRelay: String = "",
     /** How the session travels: "auto" (UDP; TCP when UDP does not connect or loses too much) | "udp" | "tcp" (QUIC over TCP). */
     val transport: String = "auto",
     /** 0 = the screen's refresh rate. */

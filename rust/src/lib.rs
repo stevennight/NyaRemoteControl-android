@@ -586,6 +586,25 @@ pub extern "system" fn Java_app_nya_remote_core_NativeCore_setTransport<'l>(mut 
     }
 }
 
+/// Routing mode ("auto" / "direct" / "p2p" / "relay") and preferred relay server; reconnects immediately.
+#[no_mangle]
+pub extern "system" fn Java_app_nya_remote_core_NativeCore_setRoute<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    route_mode: JString<'l>,
+    preferred_relay: JString<'l>,
+) {
+    let route_mode = string(&mut env, &route_mode).unwrap_or_default();
+    let preferred_relay = string(&mut env, &preferred_relay).unwrap_or_default();
+    if let Some(s) = session(h) {
+        s.cmd(session::NetCmd::SetRoute {
+            route_mode: nya_transport::RouteMode::parse(&route_mode),
+            preferred_relay,
+        });
+    }
+}
+
 /// Disconnect; a Disconnected event follows.
 #[no_mangle]
 pub extern "system" fn Java_app_nya_remote_core_NativeCore_stop(_env: JNIEnv, _cls: JClass, h: jlong) {

@@ -41,6 +41,9 @@ pub struct StartConfig {
     /// Routing path preference: "auto" | "direct" | "p2p" | "relay".
     #[serde(default)]
     pub route_mode: String,
+    /// Preferred relay server (`host` or `host:port`); empty = auto (lowest RTT).
+    #[serde(default)]
+    pub preferred_relay: String,
     /// Last successful direct LAN / IPv6 `IP:Port`.
     #[serde(default)]
     pub last_direct_addr: Option<String>,

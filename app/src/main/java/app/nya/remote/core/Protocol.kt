@@ -100,6 +100,8 @@ data class StartConfig(
     val transport: String = "auto",
     /** Routing mode: "auto" / "direct" / "p2p" / "relay". */
     val routeMode: String = "auto",
+    /** Preferred relay server address ("" = auto / lowest RTT). */
+    val preferredRelay: String = "",
     /** Last successful direct LAN / IPv6 `IP:Port`. */
     val lastDirectAddr: String? = null,
     /** Configured `nya-relay` nodes. */
@@ -178,6 +180,12 @@ sealed interface CoreEvent {
         val address: String = "",
         /** Human-readable path description ("UDP 直连" / "P2P 打洞" / "中继 UDP ..."). */
         val pathLabel: String = "",
+        /** Short path label for status bar / header. */
+        val pathShort: String = "",
+        /** Active relay server address when relayed. */
+        val relayServer: String = "",
+        /** Non-empty when P2P hole-punching failed and fell back to relay. */
+        val p2pFallbackNotice: String = "",
         /** Real direct `IP:Port` if connected directly (cached for LAN priority). */
         val directAddr: String = "",
     ) : CoreEvent
@@ -252,7 +260,7 @@ sealed interface CoreEvent {
                     s("serverName"), s("serverVersion"), s("serverFingerprint"), s("serverFingerprintShort"),
                     b("textInput"), b("fileTransfer"), b("gamepad"),
                     b("clipboardImage"), b("clipboardFiles"), b("microphone"), b("folderMount"), b("print"), b("usb"), b("hdr"),
-                    b("virtualDisplay"), b("tcp"), s("address"), s("pathLabel"), s("directAddr"),
+                    b("virtualDisplay"), b("tcp"), s("address"), s("pathLabel"), s("pathShort"), s("relayServer"), s("p2pFallbackNotice"), s("directAddr"),
                 )
                 "reconnecting" -> Reconnecting(s("message"))
                 "disconnected" -> Disconnected(s("message"))

@@ -308,9 +308,11 @@ class SessionActivity : ComponentActivity(), SessionActions {
             reverify = reverify && link == null,
             transport = s.transport,
             routeMode = s.routeMode,
+            preferredRelay = s.preferredRelay,
             lastDirectAddr = saved?.lastDirectAddr?.ifBlank { null },
             relays = config.relays,
         )
+        ui.availableRelays = config.relays.filter { it.enabled && it.server.isNotBlank() && it.token.isNotBlank() }.map { it.server }
         ui.status = Status.Connecting
         ui.pinChanged = null
         ui.verifyFingerprint = null
@@ -350,7 +352,7 @@ class SessionActivity : ComponentActivity(), SessionActions {
             }
             is CoreEvent.StreamStarted -> {
                 ui.stream = e
-                ui.notice = ""
+                if (!ui.notice.startsWith("P2P")) ui.notice = ""
                 cursorView.setSource(e.sourceWidth, e.sourceHeight)
                 streamHdr = e.hdr
                 decoder?.hdr = e.hdr
@@ -398,6 +400,14 @@ class SessionActivity : ComponentActivity(), SessionActions {
         ui.fileTransfer = e.fileTransfer
         ui.viaTcp = e.tcp
         ui.pathLabel = e.pathLabel
+        ui.pathShort = e.pathShort.ifBlank { e.pathLabel }
+        ui.activeRelayServer = e.relayServer
+        if (e.p2pFallbackNotice.isNotBlank()) {
+            val msg = e.p2pFallbackNotice
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            ui.notice = msg
+            main.postDelayed({ if (ui.notice == msg) ui.notice = "" }, 6000)
+        }
         ui.gamepad = e.gamepad
         ui.usb = e.usb
         ui.micFeature = e.microphone
@@ -609,6 +619,8 @@ class SessionActivity : ComponentActivity(), SessionActions {
         ui.transfers.clear()
         ui.viaTcp = null
         ui.pathLabel = ""
+        ui.pathShort = ""
+        ui.activeRelayServer = ""
         ui.notice = ""
         val s = session ?: return
         session = null
@@ -898,6 +910,13 @@ class SessionActivity : ComponentActivity(), SessionActions {
             ui.notice = "连接方式：${connectionModes.find { it.first == mode }?.second ?: mode}"
             main.postDelayed({ ui.notice = "" }, 2500)
         }
+    }
+
+    override fun setRoute(routeMode: String, preferredRelay: String) {
+        if (sd.routeMode == routeMode && sd.preferredRelay == preferredRelay) return
+        remember { it.copy(routeMode = routeMode, preferredRelay = preferredRelay) }
+        session?.setRoute(routeMode, preferredRelay)
+        ui.notice = "正在切换连接路径…"
     }
 
     override fun setShowStats(show: Boolean) {
