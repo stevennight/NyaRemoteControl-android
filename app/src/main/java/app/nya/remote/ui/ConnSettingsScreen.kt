@@ -70,6 +70,13 @@ private val TRANSPORTS = listOf(
     Triple("datagram", "数据报 + 纠错", "丢包时靠纠错数据恢复，恢复不了就跳过这一帧，不卡顿；多占约 10–50% 带宽"),
 )
 
+private val ROUTE_MODES = listOf(
+    Triple("auto", "自动（直连优先）", "优先尝试局域网/直连 IP（120ms 抢先窗口），连不上时自动 P2P 打洞，最后回退服务器中继"),
+    Triple("direct", "仅直连 IP", "只连接手动配置或缓存的直连 IP / 域名，不经过打洞或中继服务器"),
+    Triple("p2p", "仅设备 ID（打洞 / 中继）", "跳过手动直连 IP，通过中继信令尝试 P2P 打洞并在失败时中继"),
+    Triple("relay", "强制服务器中继", "跳过直连与打洞探测，直接通过最低延迟的中继服务器转发"),
+)
+
 private val CONNECTIONS = listOf(
     Triple("auto", "自动", "优先 UDP；UDP 连不上或丢包严重时改用 TCP，UDP 恢复后自动换回"),
     Triple("udp", "仅 UDP", "延迟最低；网络限制 UDP 时可能连不上或卡顿"),
@@ -328,6 +335,9 @@ private fun PictureCard(d: ConnSettings, bitrateMode: String, onBitrateMode: (St
         }
         Field("网络变差时", POLICIES.find { it.first == d.bitratePolicy }?.third, stacked = true) {
             Select(POLICIES.map { it.first to it.second }, d.bitratePolicy) { v -> set { it.copy(bitratePolicy = v) } }
+        }
+        Field("寻址路径", ROUTE_MODES.find { it.first == d.routeMode }?.third, stacked = true) {
+            Select(ROUTE_MODES.map { it.first to it.second }, d.routeMode) { v -> set { it.copy(routeMode = v) } }
         }
         Field("连接方式", CONNECTIONS.find { it.first == d.transport }?.third, stacked = true) {
             Select(CONNECTIONS.map { it.first to it.second }, d.transport) { v -> set { it.copy(transport = v) } }

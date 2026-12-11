@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import androidx.core.content.edit
+import app.nya.remote.core.RelayNodeConfig
 import app.nya.remote.core.ShareConfig
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -30,6 +31,8 @@ data class ConnSettings(
     val bitratePolicy: String = "auto",
     /** "auto" | "stream" | "datagram". */
     val videoTransport: String = "auto",
+    /** Routing path preference: "auto" | "direct" | "p2p" | "relay". */
+    val routeMode: String = "auto",
     /** How the session travels: "auto" (UDP; TCP when UDP does not connect or loses too much) | "udp" | "tcp" (QUIC over TCP). */
     val transport: String = "auto",
     /** 0 = the screen's refresh rate. */
@@ -97,6 +100,8 @@ data class AppConfig(
     val checkUpdates: Boolean = true,
     val showGuideOnConnect: Boolean = true,
     val showStats: Boolean = false,
+    val relays: List<RelayNodeConfig> = emptyList(),
+    val discoveryKey: String = "",
     val defaults: ConnSettings = ConnSettings(),
 ) {
     /** The name hosts see. */

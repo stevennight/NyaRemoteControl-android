@@ -234,6 +234,7 @@ fn pairs_streams_and_resyncs_on_gaps() {
         reverify: false,
         transport: "udp".into(),
         invite: None,
+        ..Default::default()
     };
     let session = Session::start(&dir, cfg).unwrap();
 
@@ -330,6 +331,7 @@ fn changed_certificate_is_reported_then_verified_by_fingerprint() {
         reverify,
         transport: String::new(),
         invite: None,
+        ..Default::default()
     };
 
     // Pinned to another certificate: not a plain failure, the app can re-check.
@@ -394,6 +396,7 @@ fn pairing_link_connects_to_the_address_that_answers() {
         reverify: false,
         transport: "udp".into(),
         invite: Some(invite.into()),
+        ..Default::default()
     };
     let s = Session::start(&dir, cfg(&link)).unwrap();
     let Event::Connected { address, server_fingerprint, .. } = wait_event(&s, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };
@@ -589,6 +592,7 @@ fn session_over_tcp_with_file_channel_and_cancels() {
         reverify: false,
         transport: "tcp".into(),
         invite: None,
+        ..Default::default()
     };
     let session = Session::start(&dir, cfg).unwrap();
     let Event::Connected { tcp, .. } = wait_event(&session, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };

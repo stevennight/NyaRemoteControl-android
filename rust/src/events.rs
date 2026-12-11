@@ -34,6 +34,10 @@ pub enum Event {
         virtual_display: bool,
         /// This connection is QUIC over TCP (else UDP).
         tcp: bool,
+        /// Human-readable path description ("UDP 直连" / "P2P 打洞" / "中继 UDP ...").
+        path_label: String,
+        /// Real direct `IP:Port` if connected directly (cached for offline LAN fallback).
+        direct_addr: String,
     },
     Reconnecting {
         message: String,

@@ -67,6 +67,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
+import app.nya.remote.core.DiscoveredHost
 import app.nya.remote.core.PairingLink
 import app.nya.remote.data.Host
 
@@ -87,9 +88,12 @@ interface DeviceActions {
 fun DevicesScreen(model: LauncherModel, actions: DeviceActions, padding: PaddingValues) {
     var adding by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<Host?>(null) }
+    var editingAddress by remember { mutableStateOf<Host?>(null) }
     var deleting by remember { mutableStateOf<Host?>(null) }
     var address by remember { mutableStateOf("") }
     val hosts = model.book.hosts.sortedByDescending { it.lastConnected }
+    val discovered = model.discoveredHosts.filter { d -> model.book.byFingerprint(d.fingerprint) == null }
+    val hasRelays = model.config.relays.any { it.enabled && it.server.isNotBlank() }
 
     LazyVerticalGrid(
         columns = GridCells.Adaptive(250.dp),
@@ -107,6 +111,16 @@ fun DevicesScreen(model: LauncherModel, actions: DeviceActions, padding: Padding
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("设备", fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 Text("  ${hosts.size} 台", color = muted, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                if (hasRelays) {
+                    OutlinedButton(
+                        onClick = model::refreshDiscovery,
+                        enabled = !model.refreshingDiscovery,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                    ) {
+                        Text(if (model.refreshingDiscovery) "刷新中…" else "刷新在线")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                }
                 OutlinedButton(onClick = actions::scanQr, contentPadding = PaddingValues(horizontal = 12.dp)) {
                     Icon(QrScanIcon, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
@@ -142,16 +156,42 @@ fun DevicesScreen(model: LauncherModel, actions: DeviceActions, padding: Padding
             }
         }
         items(hosts, key = { it.id }) { h ->
+            val online = if (model.hasPresenceKey && h.paired) {
+                model.onlineFingerprints.contains(h.fingerprint?.lowercase())
+            } else {
+                null
+            }
             DeviceCard(
                 h,
-                onConnect = { actions.connect(h.address) },
+                online = online,
+                onConnect = {
+                    val target = if (h.isFpOnly && !h.fingerprint.isNullOrBlank()) "fp:${h.fingerprint}" else h.address
+                    actions.connect(target)
+                },
                 onSettings = { actions.hostSettings(h) },
+                onEditAddress = { editingAddress = h },
                 onRename = { renaming = h },
                 onCopy = { actions.copyAddress(h) },
                 onDelete = { deleting = h },
             )
         }
-        item(key = "add") { AddCard(hosts.isEmpty()) { adding = true } }
+        item(key = "add") { AddCard(hosts.isEmpty() && discovered.isEmpty()) { adding = true } }
+        if (discovered.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(
+                    "发现的在线设备（同设备簿口令 · 离线后未配对设备自动隐藏）",
+                    color = muted,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
+            items(discovered, key = { "disc-${it.fingerprint}" }) { d ->
+                DiscoveredDeviceCard(d) {
+                    actions.connect("fp:${d.fingerprint}", d.name.ifBlank { null })
+                }
+            }
+        }
     }
 
     if (adding) {
@@ -175,6 +215,11 @@ fun DevicesScreen(model: LauncherModel, actions: DeviceActions, padding: Padding
     renaming?.let { h ->
         RenameDialog(h, onDismiss = { renaming = null }) { name ->
             model.changeHosts { it.rename(h.id, name) }.also { if (it == null) renaming = null }
+        }
+    }
+    editingAddress?.let { h ->
+        EditAddressDialog(h, onDismiss = { editingAddress = null }) { newAddr ->
+            model.changeHosts { it.setAddress(h.id, newAddr) }.also { if (it == null) editingAddress = null }
         }
     }
     deleting?.let { h ->
@@ -208,7 +253,7 @@ private fun QuickConnect(address: String, onChange: (String) -> Unit, onGo: () -
             address,
             { onChange(it.trim()) },
             Modifier.weight(1f),
-            placeholder = { Text("输入地址或粘贴配对链接直接连接，例如 100.64.0.2", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            placeholder = { Text("输入直连 IP、fp:设备指纹 或粘贴配对链接直接连接", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
             keyboardActions = KeyboardActions(onGo = { if (address.isNotBlank()) onGo() }),
@@ -224,7 +269,16 @@ private fun QuickConnect(address: String, onChange: (String) -> Unit, onGo: () -
 }
 
 @Composable
-private fun DeviceCard(h: Host, onConnect: () -> Unit, onSettings: () -> Unit, onRename: () -> Unit, onCopy: () -> Unit, onDelete: () -> Unit) {
+private fun DeviceCard(
+    h: Host,
+    online: Boolean?,
+    onConnect: () -> Unit,
+    onSettings: () -> Unit,
+    onEditAddress: () -> Unit,
+    onRename: () -> Unit,
+    onCopy: () -> Unit,
+    onDelete: () -> Unit,
+) {
     var menu by remember { mutableStateOf(false) }
     val hu = hue(h.displayName)
     Column(
@@ -254,11 +308,30 @@ private fun DeviceCard(h: Host, onConnect: () -> Unit, onSettings: () -> Unit, o
                 Text("被控端名称：${h.serverName}", color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(h.address, color = muted, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Text(
+                    h.addressDisplay,
+                    color = muted,
+                    fontSize = 12.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (online == true) Chip("在线", ChipKind.OK) else if (online == false) Chip("离线")
                 if (h.paired) Chip("已配对", ChipKind.OK) else Chip("未配对", ChipKind.WARN)
                 if (h.settings != null) Chip("单独设置")
             }
-            Text(if (h.paired) "上次连接：${ago(h.lastConnected)}" else "第一次连接需要配对码", color = muted, fontSize = 12.5.sp)
+            val sub = buildString {
+                if (h.paired) {
+                    append("上次连接：${ago(h.lastConnected)}")
+                    if (!h.isFpOnly && !h.fingerprintShort.isNullOrBlank()) {
+                        append(" · ID ${h.fingerprintShort}")
+                    }
+                } else {
+                    append("第一次连接需要配对码")
+                }
+            }
+            Text(sub, color = muted, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Button(onClick = onConnect, Modifier.weight(1f)) { Text("连接") }
@@ -266,12 +339,51 @@ private fun DeviceCard(h: Host, onConnect: () -> Unit, onSettings: () -> Unit, o
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "更多") }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("连接设置") }, onClick = { menu = false; onSettings() })
+                    DropdownMenuItem(text = { Text(if (h.isFpOnly) "设置直连 IP" else "修改直连 IP") }, onClick = { menu = false; onEditAddress() })
                     DropdownMenuItem(text = { Text("改名") }, onClick = { menu = false; onRename() })
-                    DropdownMenuItem(text = { Text("复制地址") }, onClick = { menu = false; onCopy() })
+                    DropdownMenuItem(text = { Text(if (h.isFpOnly) "复制设备 ID" else "复制地址") }, onClick = { menu = false; onCopy() })
                     DropdownMenuItem(text = { Text("删除", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; onDelete() })
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DiscoveredDeviceCard(d: DiscoveredHost, onConnect: () -> Unit) {
+    val label = d.name.ifBlank { "ID · ${d.fingerprintShort}" }
+    val hu = hue(label)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(84.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Brush.linearGradient(listOf(Color.hsl(hu, 0.42f, 0.38f), Color.hsl((hu + 40) % 360, 0.36f, 0.20f))))
+                .clickable(onClick = onConnect),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label.take(1).uppercase(), color = Color.White.copy(alpha = 0.9f), fontSize = 34.sp, fontWeight = FontWeight.Bold)
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(label, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("ID · ${d.fingerprintShort}", color = muted, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace)
+                Chip("在线", ChipKind.OK)
+                if (d.platform.isNotBlank()) Chip(d.platform)
+            }
+            val detail = if (d.lanAddrs.isNotEmpty()) "内网：${d.lanAddrs.first()} · 节点 ${d.relay}" else "中继节点：${d.relay}"
+            Text(detail, color = muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Button(onClick = onConnect, Modifier.fillMaxWidth()) { Text("配对连接") }
     }
 }
 
@@ -459,8 +571,8 @@ private fun RenameDialog(h: Host, onDismiss: () -> Unit, onSave: (String) -> Str
         title = { Text("改名") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(h.address, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = muted)
-                OutlinedTextField(name, { name = it }, placeholder = { Text(h.serverName.ifBlank { h.address }) }, singleLine = true)
+                Text(h.addressDisplay, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = muted)
+                OutlinedTextField(name, { name = it }, placeholder = { Text(h.serverName.ifBlank { h.addressDisplay }) }, singleLine = true)
                 Text(
                     (if (h.serverName.isNotBlank()) "被控端自己设置的名称是“${h.serverName}”。" else "") +
                         "留空则使用被控端的名称" + (if (h.serverName.isBlank()) "（连接后获取）" else "") + "，被控端改名后这里也跟着变。",
@@ -471,6 +583,42 @@ private fun RenameDialog(h: Host, onDismiss: () -> Unit, onSave: (String) -> Str
             }
         },
         confirmButton = { TextButton(onClick = { error = onSave(name) }) { Text("保存") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun EditAddressDialog(h: Host, onDismiss: () -> Unit, onSave: (String) -> String?) {
+    var addr by remember { mutableStateOf(if (h.isFpOnly) "" else h.address) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("直连 IP / 域名（可选）") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "同一台设备可同时拥有设备 ID 与可选直连地址（不会拆成两条记录）。多个地址用英文逗号分隔，例如 192.168.1.20, home.example.com:47100；已配对设备留空则仅按设备 ID 寻址。",
+                    fontSize = 13.sp,
+                    color = muted,
+                )
+                OutlinedTextField(
+                    addr,
+                    {
+                        addr = it
+                        error = null
+                    },
+                    label = { Text("直连地址") },
+                    placeholder = { Text("192.168.1.20, ddns:47100（可留空）") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                )
+                if (h.lastDirectAddr.isNotBlank()) {
+                    Text("上次成功直连地址：${h.lastDirectAddr}", fontSize = 12.sp, color = muted, fontFamily = FontFamily.Monospace)
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = { TextButton(onClick = { error = onSave(addr) }) { Text("保存") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
 }

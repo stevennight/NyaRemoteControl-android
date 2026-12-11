@@ -84,6 +84,29 @@ pub extern "system" fn Java_app_nya_remote_core_NativeCore_parseInvite<'l>(mut e
     env.new_string(json).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
+/// Probe configured `nya-relay` nodes and end-to-end decrypt online computers belonging
+/// to `discovery_key` (returns `DiscoveryReport` JSON). Runs without an active session.
+#[no_mangle]
+pub extern "system" fn Java_app_nya_remote_core_NativeCore_queryRelays<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    relays_json: JString<'l>,
+    discovery_key: JString<'l>,
+) -> jstring {
+    logcat::init();
+    let relays_raw = string(&mut env, &relays_json).unwrap_or_default();
+    let dkey = string(&mut env, &discovery_key).unwrap_or_default();
+    let relays: Vec<nya_transport::RelayNodeConfig> =
+        serde_json::from_str(&relays_raw).unwrap_or_default();
+    let report = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map(|rt| rt.block_on(nya_transport::connect::query_relays_and_discovery(&relays, &dkey)))
+        .unwrap_or_default();
+    let out = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
+    env.new_string(out).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 /// Next event as JSON, or null after `timeout_ms`.
 #[no_mangle]
 pub extern "system" fn Java_app_nya_remote_core_NativeCore_pollEvent<'l>(

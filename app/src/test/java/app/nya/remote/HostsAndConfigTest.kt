@@ -2,7 +2,10 @@ package app.nya.remote
 
 import android.content.SharedPreferences
 import app.nya.remote.core.CoreEvent
+import app.nya.remote.core.DiscoveryReport
 import app.nya.remote.core.PairingLink
+import app.nya.remote.core.RelayNodeConfig
+import app.nya.remote.core.coreJson
 import app.nya.remote.core.forLink
 import app.nya.remote.data.ConfigStore
 import app.nya.remote.data.ConnSettings
@@ -133,6 +136,53 @@ class HostsAndConfigTest {
         // The web page's hash: h = 7; h = (h * 31 + code) >>> 0 per character; h % 360.
         assertEquals(((7L * 31 + 'p'.code) * 31 + 'c'.code) % 360, hue("pc").toLong())
         assertTrue(hue("公司") in 0f..359f)
+    }
+
+    @Test
+    fun singleCardIdAndDirectIpMerge() {
+        val fp = "a".repeat(64)
+        var (b, h) = HostBook(emptyList()).connected("fp:$fp", "Workstation", fp, "AAAA-BBBB", 10L)
+        assertEquals(1, b.hosts.size)
+        assertTrue(h.isFpOnly)
+        assertEquals("fp:AAAA-BBBB", h.address)
+        assertEquals("ID · AAAA-BBBB", h.addressDisplay)
+        assertEquals(h.id, b.byAddress("fp:$fp")!!.id)
+
+        // Adding optional direct IP(s) updates the same card instead of splitting.
+        b = b.setAddress(h.id, "192.168.1.20, home.example.com:47100")
+        assertEquals(1, b.hosts.size)
+        assertFalse(b.byId(h.id)!!.isFpOnly)
+
+        // Connecting later via ID or IP merges into the single record and caches lastDirectAddr.
+        val res2 = b.connected("fp:$fp", "Workstation", fp, "AAAA-BBBB", 20L, "192.168.1.20:47100")
+        b = res2.first
+        assertEquals(1, b.hosts.size)
+        assertEquals("192.168.1.20, home.example.com:47100", res2.second.address)
+        assertEquals("192.168.1.20:47100", res2.second.lastDirectAddr)
+
+        // Clearing direct IP on a paired device reverts to ID-only without losing pairing.
+        b = b.setAddress(h.id, "  ")
+        assertTrue(b.byId(h.id)!!.isFpOnly)
+        assertEquals("fp:AAAA-BBBB", b.byId(h.id)!!.address)
+        assertEquals("", b.byId(h.id)!!.lastDirectAddr)
+
+        // Connected event carries pathLabel & directAddr; DiscoveryReport parses snake_case JSON.
+        val ev = CoreEvent.parse(
+            """{"type":"connected","address":"fp:AAAA-BBBB","serverName":"WS","serverVersion":"0.2.0","serverFingerprint":"$fp","serverFingerprintShort":"AAAA-BBBB","textInput":true,"fileTransfer":false,"gamepad":true,"pathLabel":"P2P 打洞","directAddr":"192.168.1.20:47100"}""",
+        ) as CoreEvent.Connected
+        assertEquals("P2P 打洞", ev.pathLabel)
+        assertEquals("192.168.1.20:47100", ev.directAddr)
+
+        val rep = coreJson.decodeFromString<DiscoveryReport>(
+            """{"relays":[{"server":"r1:47110","state":"online","rtt_ms":14,"message":""}],"online_fingerprints":["$fp"],"discovered":[{"fingerprint":"$fp","fingerprint_short":"AAAA-BBBB","name":"WS","platform":"macos","lan_addrs":["192.168.1.20:47100"],"relay":"r1:47110"}]}""",
+        )
+        assertEquals(14, rep.relays.single().rttMs)
+        assertEquals("AAAA-BBBB", rep.discovered.single().fingerprintShort)
+
+        val store = ConfigStore(MemPrefs(emptyMap()))
+        val cfg = store.update { it.copy(relays = listOf(RelayNodeConfig("r1:47110", "tok", true)), discoveryKey = "secret") }
+        assertEquals("r1:47110", store.load().relays.single().server)
+        assertEquals("secret", cfg.discoveryKey)
     }
 }
 

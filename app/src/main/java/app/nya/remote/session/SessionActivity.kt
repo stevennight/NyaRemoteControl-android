@@ -144,7 +144,7 @@ class SessionActivity : ComponentActivity(), SessionActions {
         val book = hosts.book()
         val settings = book.settingsFor(address, config.defaults)
         ui = SessionUi(settings, config.showStats, config.showGuideOnConnect)
-        ui.hostName = book.byAddress(address)?.displayName ?: newName ?: invite?.label ?: address
+        ui.hostName = book.byAddress(address)?.displayName ?: newName ?: invite?.label ?: if (address.startsWith("fp:", ignoreCase = true)) "ID · ${address.substring(3).take(12)}" else address
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) {
@@ -307,6 +307,9 @@ class SessionActivity : ComponentActivity(), SessionActions {
             shares = if (Shares.accessGranted()) s.sharedFolders else emptyList(),
             reverify = reverify && link == null,
             transport = s.transport,
+            routeMode = s.routeMode,
+            lastDirectAddr = saved?.lastDirectAddr?.ifBlank { null },
+            relays = config.relays,
         )
         ui.status = Status.Connecting
         ui.pinChanged = null
@@ -394,6 +397,7 @@ class SessionActivity : ComponentActivity(), SessionActions {
         reverify = false
         ui.fileTransfer = e.fileTransfer
         ui.viaTcp = e.tcp
+        ui.pathLabel = e.pathLabel
         ui.gamepad = e.gamepad
         ui.usb = e.usb
         ui.micFeature = e.microphone
@@ -407,13 +411,23 @@ class SessionActivity : ComponentActivity(), SessionActions {
             invite = null
         }
         // Saved (or added) under the name the host gives itself unless named here.
-        val wasSaved = hosts.book().byAddress(address) != null
+        val wasSaved = hosts.book().let { it.byFingerprint(e.fingerprint) ?: it.byAddress(address) } != null
+        var savedAddr = address
         val book = hosts.change { b ->
-            var (nb, h) = b.connected(address, e.serverName, e.fingerprint, e.fingerprintShort, System.currentTimeMillis())
+            var (nb, h) = b.connected(
+                address,
+                e.serverName,
+                e.fingerprint,
+                e.fingerprintShort,
+                System.currentTimeMillis(),
+                e.directAddr,
+            )
             val name = newName
             if (!wasSaved && name != null) nb = runCatching { nb.rename(h.id, name) }.getOrDefault(nb)
+            savedAddr = h.address
             nb
         }
+        address = savedAddr
         newName = null
         book.byAddress(address)?.let { ui.hostName = it.displayName }
         if (ui.showGuideOnConnect && !guideShown) {
@@ -594,6 +608,7 @@ class SessionActivity : ComponentActivity(), SessionActions {
         ui.offers.clear()
         ui.transfers.clear()
         ui.viaTcp = null
+        ui.pathLabel = ""
         ui.notice = ""
         val s = session ?: return
         session = null

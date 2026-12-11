@@ -224,9 +224,14 @@ class MainActivity : ComponentActivity(), DeviceActions {
             problem.value = "配对链接无效或不完整（复制时少了一部分？）"
             return
         }
-        // A saved host may also be picked by its name.
-        val host = model.book.hosts.find { it.address == address || it.name == address }
-        startActivity(SessionActivity.intent(this, host?.address ?: address, if (host == null) name else null))
+        // A saved host may also be picked by its fingerprint (`fp:...`) or name.
+        val host = model.book.byAddress(address) ?: model.book.hosts.find { it.name == address }
+        val target = when {
+            host == null -> address
+            host.isFpOnly && !host.fingerprint.isNullOrBlank() -> "fp:${host.fingerprint}"
+            else -> host.address
+        }
+        startActivity(SessionActivity.intent(this, target, if (host == null) name else null))
     }
 
     override fun connectLink(link: PairingLink, name: String?) {
@@ -274,8 +279,9 @@ class MainActivity : ComponentActivity(), DeviceActions {
 
     override fun copyAddress(h: Host) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("地址", h.address))
-        Toast.makeText(this, "已复制地址", Toast.LENGTH_SHORT).show()
+        val text = if (h.isFpOnly && !h.fingerprint.isNullOrBlank()) "fp:${h.fingerprint}" else h.address
+        cm.setPrimaryClip(ClipData.newPlainText("地址", text))
+        Toast.makeText(this, if (h.isFpOnly) "已复制设备 ID" else "已复制地址", Toast.LENGTH_SHORT).show()
     }
 
     override fun installUpdate() = model.installUpdate(this)

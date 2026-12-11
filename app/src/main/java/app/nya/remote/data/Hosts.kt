@@ -10,11 +10,13 @@ import java.util.UUID
 data class Host(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
-    /** `ip`, `ip:port`, host name; port 47100 when absent. */
+    /** `ip`, `ip:port`, comma-separated direct addresses, or `fp:<short>` when ID-only; port 47100 when absent. */
     val address: String,
     /** Pinned certificate fingerprint (hex) after the first successful connection. */
     val fingerprint: String? = null,
     val fingerprintShort: String? = null,
+    /** Last successful direct LAN / IPv6 `IP:Port` (cached automatically for Tier 1 direct priority). */
+    val lastDirectAddr: String = "",
     /** Milliseconds; 0 = never. */
     val lastConnected: Long = 0,
     /** The name the host gave itself at the last connection. */
@@ -24,7 +26,10 @@ data class Host(
     /** Own connection settings; null = the defaults. */
     val settings: ConnSettings? = null,
 ) {
-    val displayName: String get() = name.ifBlank { address }
+    val isFpOnly: Boolean get() = address.trim().startsWith("fp:", ignoreCase = true)
+    val addressDisplay: String
+        get() = if (isFpOnly) "ID · ${fingerprintShort ?: address.removePrefix("fp:").removePrefix("FP:")}" else address
+    val displayName: String get() = name.ifBlank { serverName.ifBlank { addressDisplay } }
     val paired: Boolean get() = !fingerprint.isNullOrBlank()
 }
 
@@ -34,7 +39,24 @@ data class Host(
  * names stay unique. Pure: every change returns a new book.
  */
 data class HostBook(val hosts: List<Host>) {
-    fun byAddress(address: String): Host? = hosts.find { it.address == address }
+    fun byAddress(address: String): Host? {
+        val a = address.trim()
+        if (a.isEmpty()) return null
+        hosts.find { it.address == a }?.let { return it }
+        if (a.startsWith("fp:", ignoreCase = true)) {
+            val raw = a.substring(3).trim()
+            if (raw.length == 64 && raw.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {
+                hosts.find { it.fingerprint.equals(raw, ignoreCase = true) }?.let { return it }
+            }
+            hosts.find { it.fingerprintShort.equals(raw, ignoreCase = true) }?.let { return it }
+        }
+        return null
+    }
+
+    fun byFingerprint(fingerprint: String?): Host? =
+        fingerprint?.takeIf { it.isNotBlank() }?.let { fp ->
+            hosts.find { it.fingerprint.equals(fp, ignoreCase = true) }
+        }
 
     fun byId(id: String): Host? = hosts.find { it.id == id }
 
@@ -50,7 +72,7 @@ data class HostBook(val hosts: List<Host>) {
         return name
     }
 
-    private fun automaticName(h: Host): String = uniqueName(h.serverName.trim().ifBlank { h.address }, h.id)
+    private fun automaticName(h: Host): String = uniqueName(h.serverName.trim().ifBlank { h.addressDisplay }, h.id)
 
     private fun replace(h: Host) = HostBook(hosts.map { if (it.id == h.id) h else it })
 
@@ -60,7 +82,15 @@ data class HostBook(val hosts: List<Host>) {
         require(a.isNotEmpty()) { "请输入地址" }
         require(byAddress(a) == null) { "这个地址已经保存过了" }
         val custom = name.isNotBlank()
-        val h = Host(name = uniqueName(if (custom) name.trim() else a, null), address = a, customName = custom)
+        val fp64 = if (a.startsWith("fp:", ignoreCase = true)) {
+            a.substring(3).trim().takeIf { it.length == 64 && it.all { c -> c.isDigit() || c.lowercaseChar() in 'a'..'f' } }?.lowercase()
+        } else null
+        val h = Host(
+            name = uniqueName(if (custom) name.trim() else a, null),
+            address = a,
+            fingerprint = fp64,
+            customName = custom,
+        )
         return HostBook(hosts + h)
     }
 
@@ -73,18 +103,85 @@ data class HostBook(val hosts: List<Host>) {
         return replace(h.copy(name = n, customName = true))
     }
 
+    /**
+     * Set or clear optional direct IP / domain addresses on a saved device without
+     * splitting it into two cards. Leaving [newAddress] blank on a paired device converts
+     * it to ID-only (`fp:<short>`).
+     */
+    fun setAddress(id: String, newAddress: String): HostBook {
+        val h = byId(id) ?: throw IllegalArgumentException("设备不存在")
+        val trimmed = newAddress.trim()
+        val target = if (trimmed.isEmpty()) {
+            require(h.paired) { "未配对设备必须保留直连地址" }
+            "fp:${h.fingerprintShort ?: h.fingerprint!!.take(12)}"
+        } else {
+            trimmed
+        }
+        require(hosts.none { it.id != id && it.address == target }) { "已有其他设备使用该地址" }
+        var updated = h.copy(
+            address = target,
+            lastDirectAddr = if (trimmed.isEmpty()) "" else h.lastDirectAddr,
+        )
+        if (!updated.customName) {
+            updated = updated.copy(name = automaticName(updated))
+        }
+        return replace(updated)
+    }
+
     fun remove(id: String) = HostBook(hosts.filterNot { it.id == id })
 
     /**
-     * A successful connection: matched by address, added if new. Unless named
-     * here, the host shows under the name it gives itself.
+     * A successful connection: matched by fingerprint first (so connecting by ID vs IP
+     * merges into one card), then by address, added if new. Unless named here, the host
+     * shows under the name it gives itself.
      */
-    fun connected(address: String, serverName: String, fingerprint: String, fingerprintShort: String, now: Long): Pair<HostBook, Host> {
-        var book = this
-        val old = byAddress(address) ?: Host(name = "", address = address, customName = false).also { book = HostBook(hosts + it) }
+    fun connected(
+        address: String,
+        serverName: String,
+        fingerprint: String,
+        fingerprintShort: String,
+        now: Long,
+        directAddr: String = "",
+    ): Pair<HostBook, Host> {
+        val cleanFp = fingerprint.lowercase()
+        val a = address.trim()
+        val byFp = byFingerprint(cleanFp)
+        val byAddr = byAddress(a)
+        var list = hosts
+        val old = when {
+            byFp != null && byAddr != null && byFp.id != byAddr.id -> {
+                // Merge two entries that turned out to be the same computer!
+                val mergedAddr = when {
+                    !byFp.isFpOnly && byFp.address.isNotBlank() -> byFp.address
+                    !byAddr.isFpOnly && byAddr.address.isNotBlank() -> byAddr.address
+                    else -> "fp:$fingerprintShort"
+                }
+                list = hosts.filterNot { it.id == byAddr.id }
+                byFp.copy(
+                    address = mergedAddr,
+                    settings = byFp.settings ?: byAddr.settings,
+                    customName = byFp.customName || byAddr.customName,
+                    name = if (byFp.customName) byFp.name else if (byAddr.customName) byAddr.name else byFp.name,
+                )
+            }
+            byFp != null -> byFp
+            byAddr != null -> byAddr
+            else -> {
+                val normAddr = if (a.isEmpty() || a.startsWith("fp:", ignoreCase = true)) "fp:$fingerprintShort" else a
+                Host(name = "", address = normAddr, customName = false).also { list = list + it }
+            }
+        }
+        val nextAddr = when {
+            !old.isFpOnly && old.address.isNotBlank() -> old.address
+            a.isNotEmpty() && !a.startsWith("fp:", ignoreCase = true) -> a
+            else -> "fp:$fingerprintShort"
+        }
+        var book = HostBook(list)
         var h = old.copy(
-            fingerprint = fingerprint,
+            address = nextAddr,
+            fingerprint = cleanFp,
             fingerprintShort = fingerprintShort,
+            lastDirectAddr = directAddr.ifBlank { old.lastDirectAddr },
             lastConnected = maxOf(now, old.lastConnected),
             serverName = serverName.trim(),
         )

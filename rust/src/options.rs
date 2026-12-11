@@ -5,7 +5,7 @@ use nya_proto::pb;
 use serde::Deserialize;
 
 /// `NativeCore.start` configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartConfig {
     /// `ip`, `ip:port`, `host`, `[v6]:port`.
@@ -38,6 +38,15 @@ pub struct StartConfig {
     /// too much) | "udp" | "tcp" (QUIC over TCP).
     #[serde(default)]
     pub transport: String,
+    /// Routing path preference: "auto" | "direct" | "p2p" | "relay".
+    #[serde(default)]
+    pub route_mode: String,
+    /// Last successful direct LAN / IPv6 `IP:Port`.
+    #[serde(default)]
+    pub last_direct_addr: Option<String>,
+    /// Configured `nya-relay` nodes.
+    #[serde(default)]
+    pub relays: Vec<nya_transport::RelayNodeConfig>,
     /// A pairing link (`nyaremote://pair?...`): connect to the first of its
     /// addresses that answers (`address`, if not empty, is tried too, as the
     /// first: a saved host with the link's certificate), pinning the link's
@@ -63,7 +72,13 @@ impl InviteInfo {
     /// A pairing link somewhere in `text` (pasted, scanned, opened).
     pub fn find(text: &str) -> Option<Self> {
         let i = nya_transport::invite::Invite::parse(text)?;
-        Some(Self { name: i.name.clone(), addresses: i.addresses.clone(), fingerprint: i.fingerprint.map(|f| f.to_hex()), link: i.to_link() })
+        let relays = nya_transport::invite::Invite::parse_relays(text);
+        Some(Self {
+            name: i.name.clone(),
+            addresses: i.addresses.clone(),
+            fingerprint: i.fingerprint.map(|f| f.to_hex()),
+            link: i.to_link_with_relays(&relays),
+        })
     }
 }
 

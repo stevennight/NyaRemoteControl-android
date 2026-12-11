@@ -8,6 +8,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.nya.remote.BuildConfig
+import app.nya.remote.core.DiscoveredHost
+import app.nya.remote.core.DiscoveryReport
+import app.nya.remote.core.NativeCore
+import app.nya.remote.core.RelayNodeConfig
+import app.nya.remote.core.RelayNodeStatus
+import app.nya.remote.core.coreJson
 import app.nya.remote.data.AppConfig
 import app.nya.remote.data.ConfigStore
 import app.nya.remote.data.ConnSettings
@@ -45,11 +51,24 @@ class LauncherModel(context: Context) {
         private set
     var decode by mutableStateOf("正在检测硬件解码…")
         private set
+    var relayStatuses by mutableStateOf<List<RelayNodeStatus>>(emptyList())
+        private set
+    var onlineFingerprints by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var hasPresenceKey by mutableStateOf(false)
+        private set
+    var discoveredHosts by mutableStateOf<List<DiscoveredHost>>(emptyList())
+        private set
+    var refreshingDiscovery by mutableStateOf(false)
+        private set
 
     init {
         thread(name = "nya-decoders") {
             val s = DecoderCaps.summary(DecoderCaps.detect())
             main.post { decode = s }
+        }
+        if (config.relays.any { it.enabled && it.server.isNotBlank() }) {
+            refreshDiscovery()
         }
     }
 
@@ -57,6 +76,46 @@ class LauncherModel(context: Context) {
     fun reload() {
         config = configStore.load()
         book = hostStore.book()
+        if (config.relays.any { it.enabled && it.server.isNotBlank() }) {
+            refreshDiscovery()
+        } else {
+            relayStatuses = emptyList()
+            onlineFingerprints = emptySet()
+            hasPresenceKey = false
+            discoveredHosts = emptyList()
+        }
+    }
+
+    /** Probe configured relay nodes and decrypt online computers under `discoveryKey`. */
+    fun refreshDiscovery() {
+        if (refreshingDiscovery) return
+        val relays = config.relays
+        val dkey = config.discoveryKey
+        if (relays.none { it.server.isNotBlank() }) {
+            relayStatuses = emptyList()
+            onlineFingerprints = emptySet()
+            hasPresenceKey = false
+            discoveredHosts = emptyList()
+            return
+        }
+        refreshingDiscovery = true
+        thread(name = "nya-discovery") {
+            val report = try {
+                val relaysJson = coreJson.encodeToString<List<RelayNodeConfig>>(relays)
+                val raw = NativeCore.queryRelays(relaysJson, dkey)
+                coreJson.decodeFromString<DiscoveryReport>(raw)
+            } catch (_: Throwable) {
+                DiscoveryReport()
+            }
+            main.post {
+                refreshingDiscovery = false
+                relayStatuses = report.relays
+                val anyOnlineRelay = report.relays.any { it.state == "online" }
+                hasPresenceKey = dkey.trim().isNotEmpty() && anyOnlineRelay
+                onlineFingerprints = report.onlineFingerprints.map { it.lowercase() }.toSet()
+                discoveredHosts = report.discovered
+            }
+        }
     }
 
     /** Change the hosts; returns an error message (bad name…) or null. */

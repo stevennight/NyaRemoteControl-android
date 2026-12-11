@@ -20,11 +20,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -39,10 +45,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import app.nya.remote.BuildConfig
+import app.nya.remote.core.RelayNodeConfig
 import app.nya.remote.data.AppConfig
 import app.nya.remote.data.Diagnostics
 import kotlinx.coroutines.Dispatchers
@@ -95,6 +103,8 @@ fun AboutScreen(model: LauncherModel, onInstall: () -> Unit, padding: PaddingVal
             }
             Field("硬件解码", model.decode)
         }
+
+        RelaySettingsCard(model)
 
         UpdateCard(model.update, onCheck = model::checkUpdate, onInstall = onInstall, onPage = { url ->
             context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
@@ -208,6 +218,124 @@ private fun UpdateCard(u: UpdateInfo, onCheck: () -> Unit, onInstall: () -> Unit
                         fontSize = 12.5.sp,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RelaySettingsCard(model: LauncherModel) {
+    val context = LocalContext.current
+    var relays by remember(model.config.relays) { mutableStateOf(model.config.relays) }
+    var discoveryKey by remember(model.config.discoveryKey) { mutableStateOf(model.config.discoveryKey) }
+    val dirty = relays != model.config.relays || discoveryKey != model.config.discoveryKey
+
+    Group(title = "P2P 打洞与自建中继节点") {
+        Text(
+            "配置 1 个或多个自建 nya-relay 节点后，无需公网 IP 即可按设备 ID 进行 P2P 打洞直连，打洞受阻时自动加密中继；支持多节点容灾切换。",
+            color = muted,
+            fontSize = 12.5.sp,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+        if (relays.isEmpty()) {
+            Field("尚未配置中继节点", "仅在局域网或已有公网 IP / Tailscale 时无需配置")
+        }
+        relays.forEachIndexed { i, node ->
+            val st = model.relayStatuses.find {
+                it.server.equals(node.server.trim(), ignoreCase = true) ||
+                    it.server.equals("${node.server.trim()}:47110", ignoreCase = true)
+            }
+            Column(Modifier.fillMaxWidth()) {
+                HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                Column(
+                    Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("节点 ${i + 1}", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                        if (st != null) {
+                            when (st.state) {
+                                "online" -> Chip("在线" + (st.rttMs?.let { " · ${it}ms" } ?: ""), ChipKind.OK)
+                                "disabled" -> Chip("已停用")
+                                else -> Chip(st.message.ifBlank { "不可达" }, ChipKind.ERR)
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Switch(
+                            checked = node.enabled,
+                            onCheckedChange = { v ->
+                                relays = relays.mapIndexed { j, x -> if (j == i) x.copy(enabled = v) else x }
+                            },
+                        )
+                        IconButton(onClick = { relays = relays.filterIndexed { j, _ -> j != i } }) {
+                            Icon(Icons.Filled.Close, "移除节点")
+                        }
+                    }
+                    OutlinedTextField(
+                        node.server,
+                        { v -> relays = relays.mapIndexed { j, x -> if (j == i) x.copy(server = v.trim()) else x } },
+                        label = { Text("服务器地址（默认端口 47110）") },
+                        placeholder = { Text("relay.example.com:47110") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        node.token,
+                        { v -> relays = relays.mapIndexed { j, x -> if (j == i) x.copy(token = v.trim()) else x } },
+                        label = { Text("中继访问令牌 (RELAY_TOKEN)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+        Field(
+            "个人设备簿口令（可选，端到端加密）",
+            "与自己的被控端填写相同口令后，可在“设备”页自动发现名下在线电脑并显示在线状态；中继服务器无法解密此列表。",
+            stacked = true,
+        ) {
+            OutlinedTextField(
+                discoveryKey,
+                { discoveryKey = it },
+                placeholder = { Text("留空则不启用在线设备发现") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(onClick = { relays = relays + RelayNodeConfig() }) {
+                Text("添加节点")
+            }
+            Spacer(Modifier.weight(1f))
+            if (relays.isNotEmpty() && !dirty) {
+                OutlinedButton(
+                    onClick = model::refreshDiscovery,
+                    enabled = !model.refreshingDiscovery,
+                ) {
+                    Text(if (model.refreshingDiscovery) "探测中…" else "测试连通性")
+                }
+            }
+            Button(
+                enabled = dirty,
+                onClick = {
+                    val cleaned = relays
+                        .map { it.copy(server = it.server.trim(), token = it.token.trim()) }
+                        .filter { it.server.isNotEmpty() }
+                    val cleanKey = discoveryKey.trim()
+                    model.changeConfig { it.copy(relays = cleaned, discoveryKey = cleanKey) }
+                    relays = cleaned
+                    discoveryKey = cleanKey
+                    model.refreshDiscovery()
+                    Toast.makeText(context, "中继与设备簿配置已保存", Toast.LENGTH_SHORT).show()
+                },
+            ) {
+                Text("保存")
             }
         }
     }

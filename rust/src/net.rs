@@ -77,6 +77,9 @@ pub struct Link {
     pub server_fp: Fingerprint,
     /// QUIC over TCP (else UDP).
     pub via_tcp: bool,
+    pub path: nya_transport::PathKind,
+    pub direct_addr: Option<SocketAddr>,
+    pub keepalive: Option<Arc<dyn Send + Sync>>,
 }
 
 /// How a session travels (setting `transport`).
@@ -96,6 +99,14 @@ impl Transport {
             "udp" => Self::Udp,
             "tcp" => Self::Tcp,
             _ => Self::Auto,
+        }
+    }
+
+    pub fn to_pref(self, prefer_tcp: bool) -> nya_transport::connect::TransportPref {
+        match self {
+            Self::Auto => nya_transport::connect::TransportPref::Auto { prefer_tcp },
+            Self::Udp => nya_transport::connect::TransportPref::Udp,
+            Self::Tcp => nya_transport::connect::TransportPref::Tcp,
         }
     }
 }
@@ -165,6 +176,34 @@ pub async fn open(addr: SocketAddr, id: &Identity, pinned: Option<Fingerprint>, 
 }
 
 /// Connect and complete the handshake (and pairing if the host asks for it).
+/// Connect using the unified multi-path connector (Direct / LAN -> P2P Hole Punch -> Multi-Relay).
+pub async fn connect_plan(
+    plan: nya_transport::connect::ConnectPlan,
+    id: &Identity,
+    client_name: &str,
+    client_version: &str,
+    prompt: Option<PairPrompt>,
+) -> Result<(SocketAddr, Link)> {
+    let pinned = plan.pinned;
+    let opened = nya_transport::connect::connect_smart(plan, id).await?;
+    let via_tcp = opened.path.via_tcp();
+    let addr = opened.direct_addr.unwrap_or_else(|| opened.conn.remote_address());
+    let mut link = handshake(
+        addr,
+        (opened.endpoint, opened.conn, via_tcp),
+        id,
+        pinned,
+        client_name,
+        client_version,
+        prompt,
+    )
+    .await?;
+    link.path = opened.path;
+    link.direct_addr = opened.direct_addr;
+    link.keepalive = opened.keepalive;
+    Ok((addr, link))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn connect(
     addr: SocketAddr,
@@ -286,7 +325,24 @@ async fn handshake(
     } else if pinned.is_none() {
         tracing::warn!("host already knows this client but we have no pin; trusting {server_fp}");
     }
-    Ok(Link { endpoint, conn, send, recv, neg, welcome, server_fp, via_tcp })
+    let path = if via_tcp {
+        nya_transport::PathKind::DirectTcp
+    } else {
+        nya_transport::PathKind::DirectUdp
+    };
+    Ok(Link {
+        endpoint,
+        conn,
+        send,
+        recv,
+        neg,
+        welcome,
+        server_fp,
+        via_tcp,
+        path,
+        direct_addr: Some(addr),
+        keepalive: None,
+    })
 }
 
 /// What a reconnect replays.
@@ -294,6 +350,9 @@ struct Params {
     addr: SocketAddr,
     /// The address as given (from the app, or the pairing link's one that answered).
     address: String,
+    direct_targets: Vec<String>,
+    relays: Vec<nya_transport::RelayNodeConfig>,
+    route_mode: nya_transport::RouteMode,
     pinned: Fingerprint,
     identity: Identity,
     name: String,
@@ -329,9 +388,18 @@ pub async fn main(cfg: StartConfig, identity: Identity, sh: Arc<Shared>, mut cmd
         Ok(x) => x,
         Err(e) => return sh.event(*e),
     };
+    let mut direct_targets = vec![address.clone()];
+    if let Some(last) = cfg.last_direct_addr.as_ref().filter(|s| !s.is_empty()) {
+        if !direct_targets.contains(last) {
+            direct_targets.push(last.clone());
+        }
+    }
     let p = Params {
         addr,
         address,
+        direct_targets,
+        relays: cfg.relays.clone(),
+        route_mode: nya_transport::RouteMode::parse(&cfg.route_mode),
         pinned: link.server_fp,
         identity,
         name: cfg.client_name.clone(),
@@ -354,25 +422,41 @@ async fn connect_address(
     sh: &Arc<Shared>,
     cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
 ) -> Result<(String, SocketAddr, Link), Box<Event>> {
-    let address = cfg.address.clone();
-    let addr = match tokio::task::spawn_blocking(move || nya_transport::endpoint::resolve(&address, nya_proto::DEFAULT_PORT)).await {
-        Ok(Ok(a)) => a,
-        Ok(Err(e)) => return Err(Box::new(Event::Disconnected { message: format!("{e:#}") })),
-        Err(e) => return Err(Box::new(Event::Disconnected { message: format!("{e}") })),
+    let pinned = if cfg.reverify {
+        None
+    } else {
+        cfg.pinned.as_deref().and_then(Fingerprint::from_hex).or_else(|| {
+            cfg.address
+                .trim()
+                .strip_prefix("fp:")
+                .and_then(Fingerprint::from_hex)
+        })
     };
-    let pinned = cfg.pinned.as_deref().and_then(Fingerprint::from_hex);
+    let mut direct_targets = vec![cfg.address.clone()];
+    if let Some(last) = cfg.last_direct_addr.as_ref().filter(|s| !s.is_empty()) {
+        if !direct_targets.contains(last) {
+            direct_targets.push(last.clone());
+        }
+    }
     // The code typed when adding the host is used once; after that, ask.
     let typed = Mutex::new(cfg.pair_code.clone().filter(|c| !c.trim().is_empty()));
     let prompt: PairPrompt = {
         let sh = sh.clone();
         Arc::new(move || typed.lock().unwrap().take().or_else(|| sh.ask_pair_code()))
     };
+    let plan = nya_transport::connect::ConnectPlan {
+        direct_targets,
+        pinned,
+        relays: cfg.relays.clone(),
+        route_mode: nya_transport::RouteMode::parse(&cfg.route_mode),
+        transport: transport.to_pref(false),
+    };
     let first = tokio::select! {
-        r = connect(addr, identity, pinned, &cfg.client_name, &cfg.client_version, Some(prompt), transport, false) => r,
+        r = connect_plan(plan, identity, &cfg.client_name, &cfg.client_version, Some(prompt)) => r,
         _ = wait_quit(cmds) => return Err(Box::new(Event::Disconnected { message: "已取消".into() })),
     };
-    let link = match first {
-        Ok(l) => l,
+    let (addr, link) = match first {
+        Ok(pair) => pair,
         Err(e) => {
             let message = format!("{e:#}");
             // The pin did not match: the app offers to check the host again.
@@ -418,6 +502,30 @@ async fn connect_invite(
     );
     let code = invite.code.clone();
     let prompt: PairPrompt = Arc::new(move || Some(code.clone()));
+    if cfg.relays.iter().any(|r| r.is_usable()) && invite.fingerprint.is_some() {
+        let plan = nya_transport::connect::ConnectPlan {
+            direct_targets: targets.clone(),
+            pinned: invite.fingerprint,
+            relays: cfg.relays.clone(),
+            route_mode: nya_transport::RouteMode::Auto,
+            transport: transport.to_pref(false),
+        };
+        let r = tokio::select! {
+            r = connect_plan(plan, identity, &cfg.client_name, &cfg.client_version, Some(prompt)) => r,
+            _ = wait_quit(cmds) => return Err(Box::new(Event::Disconnected { message: "已取消".into() })),
+        };
+        return match r {
+            Ok((addr, link)) => {
+                let chosen = link
+                    .direct_addr
+                    .map(|a| a.to_string())
+                    .or_else(|| targets.first().cloned())
+                    .unwrap_or_else(|| addr.to_string());
+                Ok((chosen, addr, link))
+            }
+            Err(e) => Err(Box::new(Event::Disconnected { message: format!("{e:#}") })),
+        };
+    }
     let r = tokio::select! {
         r = connect_any(&targets, identity, invite.fingerprint, &cfg.client_name, &cfg.client_version, Some(prompt), transport) => r,
         _ = wait_quit(cmds) => return Err(Box::new(Event::Disconnected { message: "已取消".into() })),
@@ -443,19 +551,22 @@ async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedReceiver
     loop {
         let l = match link.take() {
             Some(l) => l,
-            None => match connect(
-                p.addr,
-                &p.identity,
-                Some(p.pinned),
-                &p.name,
-                &p.version,
-                None,
-                next.take().unwrap_or(p.transport),
-                p.prefer_tcp_until.is_some_and(|t| Instant::now() < t),
-            )
-            .await
-            {
-                Ok(l) => l,
+            None => {
+                let tr = next.take().unwrap_or(p.transport);
+                let prefer_tcp = p.prefer_tcp_until.is_some_and(|t| Instant::now() < t);
+                let plan = nya_transport::connect::ConnectPlan {
+                    direct_targets: if p.direct_targets.is_empty() {
+                        vec![p.addr.to_string()]
+                    } else {
+                        p.direct_targets.clone()
+                    },
+                    pinned: Some(p.pinned),
+                    relays: p.relays.clone(),
+                    route_mode: p.route_mode,
+                    transport: tr.to_pref(prefer_tcp),
+                };
+                match connect_plan(plan, &p.identity, &p.name, &p.version, None).await {
+                Ok((_, l)) => l,
                 Err(e) => {
                     let since = *lost_since.get_or_insert_with(Instant::now);
                     if since.elapsed() > RECONNECT_FOR {
@@ -477,6 +588,7 @@ async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedReceiver
                         }
                     }
                     continue;
+                }
                 }
             },
         };
@@ -500,6 +612,8 @@ async fn supervise(first: Link, mut p: Params, mut cmds: mpsc::UnboundedReceiver
             hdr: l.neg.has(Feature::Hdr),
             virtual_display: l.neg.has(Feature::VirtualDisplay),
             tcp: l.via_tcp,
+            path_label: l.path.label(),
+            direct_addr: l.direct_addr.map(|a| a.to_string()).unwrap_or_default(),
         });
         match run(l, &mut p, &mut cmds, sh).await {
             End::UserQuit => return sh.event(Event::Disconnected { message: "已断开".into() }),
@@ -541,7 +655,17 @@ fn cancel_transfer(link: &FileLink, downloads: &crate::files::Downloads, id: u64
 }
 
 async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetCmd>, sh: &Arc<Shared>) -> End {
-    let Link { endpoint: _endpoint, conn, mut send, mut recv, neg, via_tcp, .. } = link;
+    let Link {
+        endpoint: _endpoint,
+        conn,
+        mut send,
+        mut recv,
+        neg,
+        via_tcp,
+        path,
+        keepalive: _keepalive,
+        ..
+    } = link;
     // Auto: since when the host has reported bad loss on UDP.
     let mut bad_since: Option<Instant> = None;
     // Auto, on TCP: try UDP again now and then.
@@ -676,7 +800,7 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
                         cancel_transfer(&files_link, &downloads, c.transfer_id);
                         sh.event(Event::TransferCancelled { id: c.transfer_id.to_string(), message: "被控端取消了传输".into() });
                     }
-                    Some(Msg::FileChannel(fc)) if neg.has(Feature::TcpFiles) => {
+                    Some(Msg::FileChannel(fc)) if neg.has(Feature::TcpFiles) && path.is_direct() => {
                         // Same address and port as QUIC (a port forward needs both).
                         let addr = conn.remote_address();
                         let (identity, pinned, link) = (p.identity.clone(), p.pinned, files_link.clone());

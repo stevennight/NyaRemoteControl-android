@@ -20,6 +20,12 @@ object NativeCore {
      */
     @JvmStatic external fun parseInvite(text: String): String?
 
+    /**
+     * Probe configured `nya-relay` nodes and end-to-end decrypt online computers belonging
+     * to [discoveryKey]; returns [DiscoveryReport] JSON. Needs no session.
+     */
+    @JvmStatic external fun queryRelays(relaysJson: String, discoveryKey: String): String
+
     /** Next event as JSON, or null after [timeoutMs]. */
     @JvmStatic external fun pollEvent(handle: Long, timeoutMs: Int): String?
 

@@ -122,6 +122,8 @@ class SessionUi(settings: ConnSettings, showStats: Boolean, showGuideOnConnect: 
     var stream by mutableStateOf<CoreEvent.StreamStarted?>(null)
     /** The connection is QUIC over TCP (null before the first connection). */
     var viaTcp by mutableStateOf<Boolean?>(null)
+    /** Human-readable path description ("UDP 直连" / "P2P 打洞" / "中继 UDP ..."). */
+    var pathLabel by mutableStateOf("")
     var role by mutableStateOf<CoreEvent.Role?>(null)
     /** Short message while something changes ("正在切换到游戏模式…"); cleared when the stream (re)starts. */
     var notice by mutableStateOf("")
@@ -390,9 +392,10 @@ fun statsLines(ui: SessionUi): List<String> {
     out += "延迟  端到端 %.1f ms   RTT %.1f ms".format(s.latencyMs, s.rttMs)
     ui.viaTcp?.let { tcp ->
         val mode = connectionModes.find { it.first == ui.settings.transport }?.second ?: "自动"
+        val what = ui.pathLabel.ifBlank { if (tcp) "TCP" else "UDP" }
         // The host's view of the path (hosts before protocol 1.8 send none).
         val path = if (s.pathRttMs > 0f) "   丢包 %.1f%%   往返 %.0f ms".format(s.pathLossPct, s.pathRttMs) else ""
-        out += "连接  ${if (tcp) "TCP" else "UDP"}（$mode）$path"
+        out += "连接  $what（$mode）$path"
     }
     val p99 = if (s.encodeP99Ms > 0) "%.1f".format(s.encodeP99Ms) else "—"
     out += "耗时  编码 %.1f/%s（中位/P99）  解码 %.1f ms".format(s.encodeMs, p99, s.decodeMs)
@@ -543,7 +546,7 @@ private fun SidePanel(ui: SessionUi, actions: SessionActions) {
                     color = muted,
                 )
             }
-            val now = when (ui.viaTcp) {
+            val now = ui.pathLabel.takeIf { it.isNotBlank() }?.let { "（现在：$it）" } ?: when (ui.viaTcp) {
                 true -> "（现在：TCP）"
                 false -> "（现在：UDP）"
                 null -> ""

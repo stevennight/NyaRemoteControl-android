@@ -1,5 +1,6 @@
 package app.nya.remote.core
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
@@ -50,6 +51,38 @@ data class StreamOptions(
 )
 
 @Serializable
+data class RelayNodeConfig(
+    val server: String = "",
+    val token: String = "",
+    val enabled: Boolean = true,
+)
+
+@Serializable
+data class RelayNodeStatus(
+    val server: String = "",
+    val state: String = "",
+    @SerialName("rtt_ms") val rttMs: Int? = null,
+    val message: String = "",
+)
+
+@Serializable
+data class DiscoveredHost(
+    val fingerprint: String = "",
+    @SerialName("fingerprint_short") val fingerprintShort: String = "",
+    val name: String = "",
+    val platform: String = "",
+    @SerialName("lan_addrs") val lanAddrs: List<String> = emptyList(),
+    val relay: String = "",
+)
+
+@Serializable
+data class DiscoveryReport(
+    val relays: List<RelayNodeStatus> = emptyList(),
+    @SerialName("online_fingerprints") val onlineFingerprints: List<String> = emptyList(),
+    val discovered: List<DiscoveredHost> = emptyList(),
+)
+
+@Serializable
 data class StartConfig(
     val address: String,
     val pinned: String? = null,
@@ -65,6 +98,12 @@ data class StartConfig(
     val reverify: Boolean = false,
     /** Connection mode: "auto" / "udp" / "tcp". */
     val transport: String = "auto",
+    /** Routing mode: "auto" / "direct" / "p2p" / "relay". */
+    val routeMode: String = "auto",
+    /** Last successful direct LAN / IPv6 `IP:Port`. */
+    val lastDirectAddr: String? = null,
+    /** Configured `nya-relay` nodes. */
+    val relays: List<RelayNodeConfig> = emptyList(),
     /**
      * A pairing link ([PairingLink.link]): its addresses are tried at once
      * ([address], if not empty, too and first), pairing with its code.
@@ -137,6 +176,10 @@ sealed interface CoreEvent {
         val tcp: Boolean = false,
         /** The address connected to; with a pairing link, the one that answered. */
         val address: String = "",
+        /** Human-readable path description ("UDP 直连" / "P2P 打洞" / "中继 UDP ..."). */
+        val pathLabel: String = "",
+        /** Real direct `IP:Port` if connected directly (cached for LAN priority). */
+        val directAddr: String = "",
     ) : CoreEvent
     data class Reconnecting(val message: String) : CoreEvent
     data class Disconnected(val message: String) : CoreEvent
@@ -209,7 +252,7 @@ sealed interface CoreEvent {
                     s("serverName"), s("serverVersion"), s("serverFingerprint"), s("serverFingerprintShort"),
                     b("textInput"), b("fileTransfer"), b("gamepad"),
                     b("clipboardImage"), b("clipboardFiles"), b("microphone"), b("folderMount"), b("print"), b("usb"), b("hdr"),
-                    b("virtualDisplay"), b("tcp"), s("address"),
+                    b("virtualDisplay"), b("tcp"), s("address"), s("pathLabel"), s("directAddr"),
                 )
                 "reconnecting" -> Reconnecting(s("message"))
                 "disconnected" -> Disconnected(s("message"))
